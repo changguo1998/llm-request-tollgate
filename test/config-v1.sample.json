@@ -1,0 +1,81 @@
+{
+  "listen": "127.0.0.1:8787",
+  "log_path": "var/requests.jsonl",
+  "connect_sec": 10,
+  "response_header_sec": 120,
+  "stream_idle_sec": 240,
+  "interval_sec": 0.5,
+  "sem_wait_sec": 5,
+  "queue_wait_sec": 10,
+  "concurrency_lock_sec": 3600,
+  "quota_lock_sec": 600,
+  "breaker_lock_sec": 300,
+  "rate_lock_sec": 60,
+  "perf_window_sec": 300,
+  "lowperf_peak_max": 5,
+  "lowperf_avg_max": 1,
+  "lowperf_rel_max": 0.2,
+  "lowperf_ttfb_max_sec": 30,
+  "lowperf_lock_sec": 300,
+  "abort_timeout_sec": 60,
+  "lowperf_exempt": ["model:m2"],
+  "retry_backoff_sec": [10, 20, 30],
+  "sticky_ttl_sec": 300,
+  "probe_enabled": true,
+
+  "providers": {
+    "p1": {
+      "name": "provider-1",
+      "base_url": "https://provider1.example/v1",
+      "headers": { "Authorization": "Bearer ${key}" },
+      "include_usage": true,
+      "error": [
+        { "name": "quota", "codes": [400, 422], "keywords": ["budget_exceeded", "Budget has been exceeded!"] },
+        { "name": "rate", "codes": [429], "keywords": ["Rate limit exceeded for api_key"] },
+        { "name": "concurrency", "codes": [429], "keywords": ["Max parallel request limit reached"] }
+      ]
+    }
+  },
+
+  "api_keys": {
+    "k1": { "name": "key-1", "env": "TOLLGATE_V1_KEY_1", "rpm_limit": 20, "concurrency": 20 },
+    "k2": { "name": "key-2", "env": "TOLLGATE_V1_KEY_2" }
+  },
+
+  "models": {
+    "m1": {
+      "name": "model-name-1",
+      "reasoning": true,
+      "thinking_level_map": { "off": "none", "high": "high" },
+      "context_window": 1000000,
+      "max_tokens": 65536
+    },
+    "m2": { "name": "model-name-2", "context_window": 200000, "max_tokens": 65536 },
+    "m3": { "name": "model-name-3", "context_window": 32768, "max_tokens": 8192 }
+  },
+
+  "upstreams": {
+    "u111": { "provider": "p1", "key": "k1", "model": "m1" },
+    "u112": { "provider": "p1", "key": "k1", "model": "m2" },
+    "u121": { "provider": "p1", "key": "k2", "model": "m1" },
+    "u122": { "provider": "p1", "key": "k2", "model": "m2" },
+    "u131": { "provider": "p1", "key": "k2", "model": "m3" }
+  },
+
+  "groups": {
+    "g1": ["u111", "u121"],
+    "g2": ["u112", "u122"]
+  },
+
+  "locks": {
+    "quota": [["p1(*)/m1"]],
+    "rate": [["p1(k1)/*"]],
+    "perf": [["p1(*)/m2"]]
+  },
+
+  "quota_lock_group": "quota",
+  "rate_lock_group": "rate",
+  "breaker_lock_group": "perf",
+  "backoff_lock_group": "perf",
+  "lowperf_lock_group": "perf"
+}
