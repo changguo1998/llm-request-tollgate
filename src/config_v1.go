@@ -117,9 +117,9 @@ type ConfigV1 struct {
 	LowPerfPeakMax     int     `json:"lowperf_peak_max"`
 	LowPerfAvgMax      int     `json:"lowperf_avg_max"`
 	LowPerfRelMax      float64 `json:"lowperf_rel_max"`
-	// LowPerfTtfbMaxSec 是高延迟阈值 (秒): 未写 = 缺省 30, 显式 0 = 关闭该项判定。
-	LowPerfTtfbMaxSec *float64 `json:"lowperf_ttfb_max_sec,omitempty"`
-	LowPerfLockSec    float64  `json:"lowperf_lock_sec"`
+	// LowPerfTtfbMaxSec 是高延迟阈值 (秒): 未写或任何非正值都表示关闭该项判定。
+	LowPerfTtfbMaxSec float64 `json:"lowperf_ttfb_max_sec,omitempty"`
+	LowPerfLockSec    float64 `json:"lowperf_lock_sec"`
 	// AbortTimeoutSec 是流式打断超时 (秒): 未写 = 缺省 60, 显式 0 = 关闭打断。
 	AbortTimeoutSec *float64 `json:"abort_timeout_sec,omitempty"`
 	// LowPerfExempt 是低性能锁豁免名单, 写法见 §4.8 (带层级前缀, 支持通配)。
@@ -432,14 +432,10 @@ func (c *ConfigV1) checkParams() []string {
 			errs = append(errs, fmt.Sprintf("%s: 不能为负 (得到 %g)", name, seen[name]))
 		}
 	}
-	// 这两个用指针区分「未写」与「显式 0」, 显式 0 有意义 (关闭), 只拦负数。
-	for _, it := range []struct {
-		name string
-		p    *float64
-	}{{"lowperf_ttfb_max_sec", c.LowPerfTtfbMaxSec}, {"abort_timeout_sec", c.AbortTimeoutSec}} {
-		if it.p != nil && *it.p < 0 {
-			errs = append(errs, fmt.Sprintf("%s: 不能为负 (得到 %g)", it.name, *it.p))
-		}
+	// 流式打断超时用指针区分「未写」(缺省 60 秒) 与「显式 0」(关闭), 只拦负数;
+	// 高延迟阈值不走这里 —— 它未写或任何非正值都表示关闭, 不报错。
+	if c.AbortTimeoutSec != nil && *c.AbortTimeoutSec < 0 {
+		errs = append(errs, fmt.Sprintf("abort_timeout_sec: 不能为负 (得到 %g)", *c.AbortTimeoutSec))
 	}
 	for i, v := range c.RetryBackoffSec {
 		if v < 0 {
@@ -931,7 +927,7 @@ func (c *ConfigV1) gate() GateCfg {
 		PerfWindowMs:  secToMs(c.PerfWindowSec), LowPerfPeakMax: c.LowPerfPeakMax, LowPerfAvgMax: c.LowPerfAvgMax,
 		LowPerfRelMax:    c.LowPerfRelMax,
 		LowPerfLockMs:    secToMs(c.LowPerfLockSec),
-		LowPerfTtfbMaxMs: secToMs(c.lowPerfTtfbMaxSec()),
+		LowPerfTtfbMaxMs: secToMs(nonNegativeSec(c.LowPerfTtfbMaxSec)),
 		AbortTimeoutMs:   secToMs(c.abortTimeoutSec()),
 		RetryBackoffMs:   secListToMs(c.RetryBackoffSec),
 		StickyTTLMs:      secToMs(c.StickyTtlSec),
@@ -943,12 +939,13 @@ func (c *ConfigV1) rateLock() time.Duration {
 	return time.Duration(secToMs(c.RateLockSec)) * time.Millisecond
 }
 
-// lowPerfTtfbMaxSec 是高延迟阈值的实际值: 未写取缺省 30 秒, 显式 0 = 关闭。
-func (c *ConfigV1) lowPerfTtfbMaxSec() float64 {
-	if c.LowPerfTtfbMaxSec == nil {
-		return defaultLowPerfTtfbMaxSec
+// nonNegativeSec 把「未写或不合法的非正值」折成 0: 对高延迟阈值来说 0 就是关闭,
+// 所以负值不必报错, 直接当关闭处理。
+func nonNegativeSec(v float64) float64 {
+	if v < 0 {
+		return 0
 	}
-	return *c.LowPerfTtfbMaxSec
+	return v
 }
 
 // abortTimeoutSec 是流式打断超时的实际值: 未写取缺省 60 秒, 显式 0 = 关闭打断。
@@ -963,9 +960,6 @@ func (c *ConfigV1) abortTimeoutSec() float64 {
 func (c *ConfigV1) probeEnabled() bool {
 	return c.ProbeEnabled == nil || *c.ProbeEnabled
 }
-
-// defaultLowPerfTtfbMaxSec 是高延迟阈值的缺省值 (秒); 显式 0 = 关闭该项判定。
-const defaultLowPerfTtfbMaxSec = 30.0
 
 // ---------- 显示名与引用 ----------
 

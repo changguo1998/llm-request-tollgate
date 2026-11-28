@@ -110,23 +110,32 @@ func TestV1LoadDefaults(t *testing.T) {
 	if c.IntervalSec != 0.5 || c.RateLockSec != 60 || c.PerfWindowSec != 300 {
 		t.Fatalf("门控缺省值不对: interval=%v rate=%v perf=%v", c.IntervalSec, c.RateLockSec, c.PerfWindowSec)
 	}
-	if c.LowPerfTtfbMaxSec != nil {
-		t.Errorf("lowperf_ttfb_max_sec 未写时应留 nil, 由 lowPerfTtfbMaxSec() 兜底")
+	// 高延迟阈值: 未写即关闭, 没有缺省阈值
+	if c.LowPerfTtfbMaxSec != 0 {
+		t.Errorf("lowperf_ttfb_max_sec 未写时应为 0, 得到 %v", c.LowPerfTtfbMaxSec)
 	}
-	if got := c.gate().LowPerfTtfbMaxMs; got != 30000 {
-		t.Errorf("高延迟阈值缺省应为 30000ms, 得到 %d", got)
+	if got := c.gate().LowPerfTtfbMaxMs; got != 0 {
+		t.Errorf("高延迟阈值未写应关闭 (0ms), 得到 %d", got)
 	}
 	if got := c.gate().AbortTimeoutMs; got != 60000 {
 		t.Errorf("流式打断超时缺省应为 60000ms, 得到 %d", got)
 	}
-	// 显式 0 = 关闭
-	c0 := mustLoadV1(t, strings.Replace(v1Base, `"groups": {"g1": ["u1"]}`,
-		`"groups": {"g1": ["u1"]}, "lowperf_ttfb_max_sec": 0, "abort_timeout_sec": 0`, 1))
-	if got := c0.gate().LowPerfTtfbMaxMs; got != 0 {
-		t.Errorf("显式 0 应关闭高延迟阈值, 得到 %d", got)
+	// 显式 0 与负值都表示关闭
+	for _, v := range []string{"0", "-5"} {
+		c0 := mustLoadV1(t, strings.Replace(v1Base, `"groups": {"g1": ["u1"]}`,
+			`"groups": {"g1": ["u1"]}, "lowperf_ttfb_max_sec": `+v+`, "abort_timeout_sec": 0`, 1))
+		if got := c0.gate().LowPerfTtfbMaxMs; got != 0 {
+			t.Errorf("lowperf_ttfb_max_sec=%s 应关闭高延迟阈值 (0ms), 得到 %d", v, got)
+		}
+		if got := c0.gate().AbortTimeoutMs; got != 0 {
+			t.Errorf("显式 0 应关闭流式打断, 得到 %d", got)
+		}
 	}
-	if got := c0.gate().AbortTimeoutMs; got != 0 {
-		t.Errorf("显式 0 应关闭流式打断, 得到 %d", got)
+	// 正常阈值照常换算
+	c30 := mustLoadV1(t, strings.Replace(v1Base, `"groups": {"g1": ["u1"]}`,
+		`"groups": {"g1": ["u1"]}, "lowperf_ttfb_max_sec": 45`, 1))
+	if got := c30.gate().LowPerfTtfbMaxMs; got != 45000 {
+		t.Errorf("lowperf_ttfb_max_sec=45 应为 45000ms, 得到 %d", got)
 	}
 	// 显式 false
 	cf := mustLoadV1(t, strings.Replace(v1Base, `"groups": {"g1": ["u1"]}`,

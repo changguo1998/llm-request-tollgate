@@ -66,7 +66,7 @@
 | 14 | `lowperf_peak_max` | int | 5 | 低吞吐峰值门槛 |
 | 15 | `lowperf_avg_max` | int | 1 | 低吞吐平均门槛 |
 | 16 | `lowperf_rel_max` | float | 0.2 | 低吞吐相对门槛 |
-| 17 | `lowperf_ttfb_max_sec` | float | 30 | 高延迟阈值, 0 表示关闭 |
+| 17 | `lowperf_ttfb_max_sec` | float | 0 (关闭) | 高延迟阈值; 未写或任何非正值都表示关闭该项判定 |
 | 18 | `lowperf_lock_sec` | float | 300 | 低性能锁时长 |
 | 19 | `abort_timeout_sec` | float | 60 | 流式打断超时, 0 表示关闭 |
 | 20 | `lowperf_exempt` | string[] | `[]` | 低性能豁免, 带层级前缀, 见 §4.8 |
@@ -426,7 +426,7 @@
 | 14 | `locks` 每组非空, 成员不重复, 模式三段写全, `*` 只整段通配, 引用存在, 展开后零匹配 | 报错 |
 | 15 | 同一个组名下, 一个 U 不得落进两个组 | 报错 |
 | 16 | 顶层 `*_lock_group` 写了值就必须在 `locks` 里存在 | 报错 |
-| 17 | 顶层时间参数与 `retry_backoff_sec` 元素为负 | 报错 |
+| 17 | 顶层时间参数与 `retry_backoff_sec` 元素为负 (例外: `lowperf_ttfb_max_sec` 非正值表示关闭, 不报错) | 报错 |
 | 18 | 某行 `upstreams` 没进任何 `groups` | 自动补组 (§3.6), 不报错 |
 | 19 | 自动补出的组名与显式 `groups` 键撞名 | 报错 |
 | 20 | `name` 重复 (含 `providers` / `api_keys` / `models`) | 警告 |
