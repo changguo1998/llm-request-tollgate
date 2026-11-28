@@ -38,114 +38,110 @@ func (a *App) flowActives() []flow {
 	return out
 }
 
-// candViews 读每个候选上游的瞬时调度状态 (逐个短锁, 不嵌套)。
+// candViews 读每个调度单元 (provider, key) 的瞬时状态, 每行带上它下面各候选 (U) 的
+// 锁与队列明细。调度单元与候选共用一个互斥量, 所以整行一次短锁读完, 不嵌套。
 func (a *App) candViews() []candView {
 	a.mu.RLock()
-	cands := make([]*cand, 0, len(a.cands))
-	for _, c := range a.cands {
-		cands = append(cands, c)
+	scheds := make([]*sched, 0, len(a.scheds))
+	for _, s := range a.scheds {
+		scheds = append(scheds, s)
 	}
-	// groupOrder 整体重建 (applyConfig 换新 map), 拿引用后在锁外读是安全的。
-	order := a.groupOrder
+	bySched := make(map[*sched][]*cand, len(a.scheds))
+	for _, c := range a.cands {
+		bySched[c.sched] = append(bySched[c.sched], c)
+	}
+	ups := a.upstreams
 	a.mu.RUnlock()
 	now := time.Now()
-	out := make([]candView, 0, len(cands))
-	for _, c := range cands {
-		out = append(out, c.view(order[c.id], now))
+	out := make([]candView, 0, len(scheds))
+	for _, s := range scheds {
+		out = append(out, s.view(bySched[s], ups, now))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
-// view 锁住一个候选读出瞬时状态: 队列计数 + 汇总锁 + 记账组 + 模型视角。
-func (c *cand) view(groups []string, now time.Time) candView {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+// view 读一个调度单元的瞬时状态: 队列与并发上限来自调度单元, 锁与退避按候选汇总。
+// 每一项是 (provider, key) 一行, 明细挂在该行下面的候选上。
+func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, now time.Time) candView {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	v := candView{
-		ID: c.id, Queue: c.queued(), InFlight: c.inFlight, SoftCap: c.softCap,
-		Probing: c.probing,
+		ID: schedKey(s.provider, s.key), Queue: len(s.flow), ModelQueue: 0,
+		InFlight: s.inFlight, SoftCap: s.softCap, Probing: s.probing,
 	}
-	c.aggLocks(&v, now)
-	v.Groups = c.groupView(groups, now)
-	v.Models = c.modelView(now)
-	if left := c.concLock.left(now); left > 0 {
-		v.ConcMs = msCeil(left)
-	}
-	if left := c.nextSend.Sub(now); left > 0 {
+	if left := s.nextSend.Sub(now); left > 0 {
 		v.NextMs = msCeil(left)
 	}
+	lockLeft := map[string]int64{}
+	models := make([]candModelLock, 0, len(cands))
+	for _, c := range cands {
+		up := ups[c.id]
+		modelName := ""
+		display := c.id
+		if up != nil {
+			modelName, display = up.ModelName, up.Display()
+		}
+		v.ModelQueue += c.queued()
+		// 每个候选只对应一个真实模型: 退避与连续错误合成一行。
+		row := candModelLock{Model: modelName, Queue: c.queued()}
+		if row.Model == "" {
+			row.Model = c.id
+		}
+		row.Upstream, row.Display = c.id, display
+		for model, g := range c.modelGates {
+			_ = model
+			if g.fails > row.Fails {
+				row.Fails = g.fails
+			}
+			if g.fails > v.ErrStrk {
+				v.ErrStrk = g.fails
+			}
+			if left := g.pausedUntil.Sub(now); left > 0 {
+				row.PausedMs = msCeil(left)
+				if row.PausedMs > v.PausedMs {
+					v.PausedMs = row.PausedMs
+				}
+			}
+		}
+		var longest int64
+		var longestWhy string
+		// 候选与调度单元共用一把互斥量, 这里已经在 s.mu 内, 直接读锁表 (不再调会加锁的辅助)。
+		for _, kind := range lockKinds {
+			l, ok := c.locks[kind]
+			if !ok || !l.locked(now, c.recoverProbe) {
+				continue
+			}
+			left := l.lockedLeft(now).Milliseconds()
+			if left > lockLeft[kind] {
+				lockLeft[kind] = left
+			}
+			if left > longest {
+				longest, longestWhy = left, kind
+			}
+			if kind == lockConcurrency && left > v.ConcMs {
+				v.ConcMs = left
+			}
+		}
+		if longest > row.LeftMs {
+			row.LeftMs, row.Why = longest, longestWhy
+		}
+		models = append(models, row)
+	}
+	names := make([]string, 0, len(lockLeft))
+	for kind := range lockLeft {
+		names = append(names, kind)
+	}
+	sort.Strings(names)
+	for _, kind := range names {
+		v.Groups = append(v.Groups, candGroup{Name: kind, LockMs: lockLeft[kind]})
+		if lockLeft[kind] > v.LockMs {
+			v.LockMs, v.LockWhy = lockLeft[kind], kind
+		}
+	}
+	sort.Slice(models, func(i, j int) bool { return models[i].Model < models[j].Model })
+	v.Models = models
 	return v
-}
-
-// aggLocks 汇总该上游最坏的连错 / 退避 / 组额度锁; 额度锁按组记, 上游行给出最久的
-// 那一把 (老消费方还看这个汇总值)。
-func (c *cand) aggLocks(v *candView, now time.Time) {
-	for _, g := range c.modelGates {
-		if g.fails > v.ErrStrk {
-			v.ErrStrk = g.fails
-		}
-		if left := g.pausedUntil.Sub(now); left > 0 && msCeil(left) > v.PausedMs {
-			v.PausedMs = msCeil(left)
-		}
-	}
-	for _, l := range c.groupLocks {
-		if left := l.left(now); left > 0 && msCeil(left) > v.LockMs {
-			v.LockMs, v.LockWhy = msCeil(left), l.reason
-		}
-	}
-}
-
-// groupView 是记账列的快照: 声明过的组都列出来 (没锁也列, 组名要当表头), 无 models
-// 的上游只有默认组。
-func (c *cand) groupView(names []string, now time.Time) []candGroup {
-	if len(names) == 0 {
-		names = []string{defaultGroup}
-	}
-	out := make([]candGroup, 0, len(names))
-	for _, name := range names {
-		g := candGroup{Name: name}
-		if l, ok := c.groupLocks[name]; ok {
-			g.LockMs = msCeil(l.left(now))
-		}
-		out = append(out, g)
-	}
-	return out
-}
-
-// modelView 是模型视角的快照: 只列真正进过队列的 上游/模型 (队列已空但曾经有过请求的
-// 也算), 不按逻辑名或配置里的候选清单铺开; 按模型 id 排序。
-func (c *cand) modelView(now time.Time) []candModelLock {
-	models := map[string]*candModelLock{}
-	ensure := func(m string) *candModelLock {
-		if x := models[m]; x != nil {
-			return x
-		}
-		x := &candModelLock{Model: m}
-		models[m] = x
-		return x
-	}
-	for m := range c.seen {
-		ensure(m)
-	}
-	for m, q := range c.modelQ {
-		ensure(m).Queue = len(q)
-	}
-	for model, g := range c.modelGates {
-		x := ensure(model)
-		x.Fails = g.fails
-		if left := g.pausedUntil.Sub(now); left > 0 {
-			x.PausedMs = msCeil(left)
-		}
-		if left := g.lock.left(now); left > 0 {
-			x.LeftMs, x.Why = msCeil(left), g.lock.reason
-		}
-	}
-	out := make([]candModelLock, 0, len(models))
-	for _, x := range models {
-		out = append(out, *x)
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Model < out[j].Model })
-	return out
 }
 
 func (a *App) listenAddr() string {

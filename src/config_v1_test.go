@@ -29,13 +29,13 @@ func writeV1(t *testing.T, body string) string {
 }
 
 // loadV1Lenient 以离线编辑模式 (放行环境变量缺失) 加载配置。
-func loadV1Lenient(t *testing.T, body string) (*ConfigV1, error) {
+func loadV1Lenient(t *testing.T, body string) (*Config, error) {
 	t.Helper()
-	return loadConfigV1Opt(writeV1(t, body), true)
+	return loadConfigOpt(writeV1(t, body), true)
 }
 
 // mustLoadV1 加载配置并要求成功。
-func mustLoadV1(t *testing.T, body string) *ConfigV1 {
+func mustLoadV1(t *testing.T, body string) *Config {
 	t.Helper()
 	c, err := loadV1Lenient(t, body)
 	if err != nil {
@@ -45,11 +45,11 @@ func mustLoadV1(t *testing.T, body string) *ConfigV1 {
 }
 
 // v1Sample 加载仓库里的 v1 样例配置 (环境变量在这里补齐)。
-func v1Sample(t *testing.T) *ConfigV1 {
+func v1Sample(t *testing.T) *Config {
 	t.Helper()
 	t.Setenv("TOLLGATE_V1_KEY_1", "sk-1")
 	t.Setenv("TOLLGATE_V1_KEY_2", "sk-2")
-	c, err := loadConfigV1("../test/config-v1.sample.json")
+	c, err := loadConfig("../test/config-v1.sample.json")
 	if err != nil {
 		t.Fatalf("样例配置应加载成功: %v", err)
 	}
@@ -301,7 +301,7 @@ func TestV1Validate(t *testing.T) {
 func TestV1ValidateEnv(t *testing.T) {
 	t.Setenv("TOLLGATE_V1_MISSING", "")
 	body := strings.Replace(v1Base, `"env": "TOLLGATE_V1_KEY_1"`, `"env": "TOLLGATE_V1_MISSING"`, 1)
-	if _, err := loadConfigV1(writeV1(t, body)); err == nil || !strings.Contains(err.Error(), "TOLLGATE_V1_MISSING") {
+	if _, err := loadConfig(writeV1(t, body)); err == nil || !strings.Contains(err.Error(), "TOLLGATE_V1_MISSING") {
 		t.Fatalf("严格模式缺环境变量应报错, 得到 %v", err)
 	}
 	if _, err := loadV1Lenient(t, body); err != nil {

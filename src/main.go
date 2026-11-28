@@ -182,14 +182,23 @@ func splitWindows(s string) []string {
 	return ws
 }
 
-// runCheck 校验配置并打印概要。
+// runCheck 校验配置并打印概要: 五张表条数、每个逻辑名的候选链长度、自动补出的组名。
 func runCheck(cfgPath string) {
 	cfg, err := loadConfig(cfgPath)
 	if err != nil {
 		log.Fatalf("config invalid: %v", err)
 	}
-	log.Printf("config OK: listen=%s log_path=%s upstreams=%d aliases=%d",
-		cfg.Listen, cfg.LogPath, len(cfg.Upstreams), len(cfg.Aliases))
+	s := cfg.summary()
+	log.Printf("config OK: listen=%s log_path=%s %s", cfg.Listen, cfg.LogPath, s.String())
+	if len(s.AutoGroups) > 0 {
+		log.Printf("auto groups: %s", strings.Join(s.AutoGroups, ", "))
+	}
+	for _, name := range sortedKeysOf(s.ChainLens) {
+		log.Printf("group %s: %d candidates", name, s.ChainLens[name])
+	}
+	for _, w := range s.Warnings {
+		log.Printf("warning: %s", w)
+	}
 }
 
 // serveProxy 是常驻模式: 起服务 + SIGHUP 热加载别名与上游。

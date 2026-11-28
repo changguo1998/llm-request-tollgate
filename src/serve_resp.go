@@ -79,7 +79,7 @@ func (s *serveState) checkStreamAbort(realModel string, tokens int, bytes int64,
 		return
 	}
 	g := s.gate
-	if g.AbortTimeoutMs <= 0 || g.lowPerfExempt(realModel) {
+	if g.AbortTimeoutMs <= 0 || s.app.lowPerfExempt(s.servedUp.ID) {
 		return
 	}
 	d := msCeil(time.Since(firstAt))
@@ -127,7 +127,7 @@ func (s *serveState) checkLowPerf(realModel string, tokens int, bytes int64, fir
 		return lowPerfHits{decode: true, perf: true}
 	}
 	g := s.gate
-	if g.lowPerfExempt(realModel) {
+	if s.app.lowPerfExempt(s.servedUp.ID) {
 		return h // 豁免名单内的模型不判 (与低性能锁同口径)
 	}
 	if g.AbortTimeoutMs > 0 && msCeil(time.Since(firstAt)) > int64(g.AbortTimeoutMs) {

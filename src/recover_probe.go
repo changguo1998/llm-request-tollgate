@@ -14,7 +14,7 @@ import (
 )
 
 // probeBody 是内置的最小探测请求 (固定, 不进配置): 一个 token 的对话, 只为探可达性。
-// 发送前把 {model} 换成真实模型 id。探测直接走 transport, 不经 serve 主链路, 所以
+// 发送前把 {model} 换成真实模型名。探测直接走 transport, 不经 serve 主链路, 所以
 // 不写请求日志、不进 flow 视图、也不进吞吐/性能样本。
 const probeBody = `{"model":"{model}","max_tokens":1,"messages":[{"role":"user","content":"ping"}]}`
 
@@ -38,31 +38,6 @@ func (a *App) gateSnap() GateCfg {
 	return a.gate
 }
 
-// probeModel 给恢复探测定一个真实模型 id: 模型锁直接用 t.model; 额度组锁从该组的
-// 模型里挑一个代表 (上游声明过 models 就查组表, 否则从别名里找任一指向该组的模型)。
-func (a *App) probeModel(upID, group string, t recoverRef) string {
-	if t.isModel {
-		return t.model
-	}
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	if by, ok := a.groups[upID]; ok {
-		for m, g := range by {
-			if g == group {
-				return m
-			}
-		}
-	}
-	for _, list := range a.aliases {
-		for _, at := range list {
-			if at.Upstream == upID && at.Group == group {
-				return at.Model
-			}
-		}
-	}
-	return ""
-}
-
 // armLockRecovery 按锁的到期时间挂一个一次性定时器, 到点进入恢复并发起探测。
 // 每把 probeable 锁只在加锁/重锁时挂一次; 期间被请求抢先认领也不会重复探测。
 func (a *App) armLockRecovery(t recoverRef, until time.Time) {
@@ -71,15 +46,15 @@ func (a *App) armLockRecovery(t recoverRef, until time.Time) {
 		d = 0
 	}
 	time.AfterFunc(d, func() {
-		if _, claimed := t.c.beginRecovery(t.model, t.group); claimed {
+		if _, claimed := t.c.beginRecovery(); claimed {
 			go a.runRecovery(t.c, t)
 		}
 	})
 }
 
 // kickRecovery 请求路径触发: 命中恢复态时认领一笔探测 (去重), 认领到就后台发。
-func (a *App) kickRecovery(c *cand, model, group string) {
-	r, claimed := c.beginRecovery(model, group)
+func (a *App) kickRecovery(c *cand) {
+	r, claimed := c.beginRecovery()
 	if claimed {
 		go a.runRecovery(c, r)
 	}
@@ -94,13 +69,12 @@ func (a *App) runRecovery(c *cand, t recoverRef) {
 	enabled := a.cfg != nil && a.cfg.probeEnabled()
 	up := a.upstreams[c.id]
 	a.mu.RUnlock()
-	modelID := a.probeModel(c.id, t.group, t)
-
-	// 恢复已关掉 / 上游没了 / 探不到可用的真实模型: 按通过兜底直接解锁, 不拖成无限锁。
-	if !enabled || up == nil || modelID == "" {
-		c.settleRecovery(t, true, g)
+	// 恢复已关掉 / 候选没了 / 探不到真实模型: 按通过兜底直接解锁, 不拖成无限锁。
+	if !enabled || up == nil || up.ModelName == "" {
+		a.settleAndFollow(c, t, true, g)
 		return
 	}
+	modelID := up.ModelName
 	a.evAdd("probe", "", c.id, modelID, "probe")
 
 	// 沿用触发锁的请求路径 (chat 或 responses): 只回聊天接口的上游, 探测也去聊天;
@@ -130,17 +104,43 @@ func (a *App) runRecovery(c *cand, t recoverRef) {
 	a.probeResult(c, t, g, modelID, ttfb)
 }
 
+// settleAndFollow 结算一笔恢复探测, 并让同组的其它成员跟随结果: 通过则一起解锁, 失败
+// 则一起续锁 (组锁的语义是「整组同生共死」)。
+func (a *App) settleAndFollow(c *cand, t recoverRef, ok bool, g GateCfg) time.Time {
+	c.mu.Lock()
+	members := append([]string(nil), c.locks[t.kind].members...)
+	c.mu.Unlock()
+	until := c.settleRecovery(t, ok, g)
+	for _, u := range members {
+		if u == c.id {
+			continue
+		}
+		a.mu.RLock()
+		cd := a.cands[u]
+		a.mu.RUnlock()
+		if cd == nil {
+			continue
+		}
+		if ok {
+			cd.clearKind(t.kind)
+			continue
+		}
+		cd.applyLock(t.kind, lockState{until: until, reason: t.reason, path: t.path, members: members})
+	}
+	return until
+}
+
 // probeResult 结算探测成功: 低性能锁额外看首字节时延, 超限仍按失败重锁。
 func (a *App) probeResult(c *cand, t recoverRef, g GateCfg, modelID string, ttfb time.Duration) {
 	// 低性能锁的恢复不仅看可达性: 配置了首字节时延阈值时, 探测 TTFB 超限说明性能
 	// 还没恢复, 按失败重锁 (否则会「放行一笔又锁上」的周期抖动)。其他锁只看可达性。
-	if t.reason == lowPerfReason {
+	if t.kind == lockLowPerf {
 		if thr := g.lowPerfTtfbMax(); thr > 0 && ttfb > thr {
 			a.probeFail(c, t, g, modelID, "ttfb "+durStr(ttfb))
 			return
 		}
 	}
-	c.settleRecovery(t, true, g)
+	a.settleAndFollow(c, t, true, g)
 	a.evAdd("probe", "", c.id, modelID, "probe"+stageSep+"ok")
 }
 
@@ -159,14 +159,14 @@ func probeRequest(up *UpstreamCfg, upPath string, body []byte) (*http.Request, e
 
 // probeFail 探测失败: 按原锁时长重锁并重挂下一次, 事件里带细分原因。
 func (a *App) probeFail(c *cand, t recoverRef, g GateCfg, modelID, why string) {
-	until := c.settleRecovery(t, false, g)
+	until := a.settleAndFollow(c, t, false, g)
 	a.armLockRecovery(t, until)
 	a.evAdd("probe", "", c.id, modelID, probeFailText(t, g, why))
 }
 
-// probeFailText 写探测失败后按原锁时长重锁的事件: `probe → fail(原因) → lock(锁原因 倒计时)`。
-// 归因词只取锁自己的原因 (quota / breaker / lowperf), 失败细分放 fail 参数里。
+// probeFailText 写探测失败后按原锁时长重锁的事件: `probe → fail(原因) → lock(锁种 倒计时)`。
+// 归因词只取锁种本身, 失败细分放 fail 参数里。
 func probeFailText(t recoverRef, g GateCfg, why string) string {
-	return "probe" + stageSep + "fail(" + why + ")" + stageSep + "lock(" + t.reason + " " +
-		durStr(recoverLockDur(t.reason, g)) + ")"
+	return "probe" + stageSep + "fail(" + why + ")" + stageSep + "lock(" + t.kind + " " +
+		durStr(recoverLockDur(t.kind, g)) + ")"
 }

@@ -16,7 +16,9 @@ type logRec struct {
 	Ts        string `json:"ts"`
 	Req       uint64 `json:"req,omitempty"` // 跨重启唯一的请求编号 ((分钟数+1)*100+分钟内序号, 见 observe_flow.go; 0 = 未派发的请求)
 	Logical   string `json:"logical"`
-	Upstream  string `json:"upstream"`
+	Upstream  string `json:"upstream"`           // 候选 (U) 键
+	Provider  string `json:"provider,omitempty"` // 该笔命中的 provider 键
+	Key       string `json:"key,omitempty"`      // 该笔使用的 key 键
 	Model     string `json:"model"`
 	Path      string `json:"path"`
 	Stream    bool   `json:"stream"`
@@ -151,6 +153,16 @@ func (a *App) openLog() error {
 func (a *App) logReq(rec logRec) {
 	if a.logger == nil {
 		return
+	}
+	// provider / key 由候选键反查: 各条落日志的路径只填 upstream 与 model, 这里统一补齐
+	// (热加载后候选可能已不在配置里, 那就只留 upstream 键)。
+	if rec.Upstream != "" && rec.Provider == "" {
+		a.mu.RLock()
+		up := a.upstreams[rec.Upstream]
+		a.mu.RUnlock()
+		if up != nil {
+			rec.Provider, rec.Key = up.Provider, up.Key
+		}
 	}
 	b, _ := json.Marshal(rec)
 	a.logMu.Lock()
