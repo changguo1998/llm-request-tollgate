@@ -299,14 +299,19 @@ func failClassParam(at attempt, status int, body []byte) string {
 	return strconv.Itoa(status)
 }
 
-// lockParam 是锁原因 + 剩余时间的短词 (reject 的参数), 时长保留 mm:ss。
-func lockParam(reason string, left time.Duration) string {
-	name := "quota"
+// gateName 是锁原因到展示词的映射: 额度 quota / 熔断 breaker / 低性能 lowperf。
+// 事件文案与 TUI 链尾共用这一套词。
+func gateName(reason string) string {
 	switch reason {
 	case "breaker":
-		name = "breaker"
+		return "breaker"
 	case lowPerfReason:
-		name = "lowperf"
+		return "lowperf"
 	}
-	return name + " " + durStr(left)
+	return "quota"
+}
+
+// lockParam 是锁原因 + 剩余时间的短词 (reject 的参数), 时长保留 mm:ss。
+func lockParam(reason string, left time.Duration) string {
+	return gateName(reason) + " " + durStr(left)
 }

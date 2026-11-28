@@ -21,7 +21,7 @@ func TestViewFlowAndEvents(t *testing.T) {
 	}()
 
 	id := a.flowStart("m1", "agent-x", "/v1/chat/completions", true)
-	a.flowStage(id, "up1", "real-m1", stageSend, "backoff 3s", 2)
+	a.flowStage(id, "up1", "real-m1", stageSend, "backoff", time.Now().Add(3*time.Second), 2)
 	act := a.flowActives()
 	if len(act) != 1 {
 		t.Fatalf("进行中的请求应有一条, 得到 %d", len(act))
@@ -59,6 +59,37 @@ func TestViewFlowAndEvents(t *testing.T) {
 	a.flowEnd(id)
 	if got := len(a.flowActives()); got != 0 {
 		t.Fatalf("结束后进行中应为 0, 得到 %d", got)
+	}
+}
+
+// 卡住原因的倒计时按快照时刻现算: 同一请求不改阶段, 截止时刻一到, 下一次快照的剩余就变
+// (不是冻在阶段上报那一刻的值)。
+func TestFlowGateCountdownTicks(t *testing.T) {
+	a, err := newApp(&Config{Listen: "127.0.0.1:0", LogPath: filepath.Join(t.TempDir(), "req.jsonl")})
+	if err != nil {
+		t.Fatalf("newApp: %v", err)
+	}
+	defer func() {
+		if a.logW != nil {
+			a.logW.Close()
+		}
+	}()
+
+	id := a.flowStart("m1", "", "/v1/chat/completions", false)
+	a.flowStage(id, "up1", "real-m1", stageModelWait, "backoff", time.Now().Add(30*time.Second), 1)
+	act := a.flowActives()
+	if len(act) != 1 {
+		t.Fatalf("应有一笔进行中请求, 得到 %d", len(act))
+	}
+	if !strings.HasPrefix(act[0].Gate, "backoff ") || act[0].Gate == "backoff" {
+		t.Fatalf("卡住原因应带倒计时: %q", act[0].Gate)
+	}
+	// 不改阶段, 只把截止时刻拨到已过期: 剩余归 0, 说明是每拍现算的。
+	a.flowMu.Lock()
+	a.flows[id].gateUntil = time.Now().Add(-time.Second)
+	a.flowMu.Unlock()
+	if got := a.flowActives()[0].Gate; got != "backoff 0s" {
+		t.Fatalf("过期的卡住原因应为 backoff 0s, 得到 %q", got)
 	}
 }
 

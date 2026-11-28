@@ -92,9 +92,10 @@ func (a *App) flowStart(logical, source, path string, stream bool) uint64 {
 }
 
 // flowStage 更新一笔进行中请求的展示状态; up/mod 为空表示不改这两列。
-// gate 由调用方先算好 (读 cand 的锁/节拍), 这里只写展示字段, 不碰调度。
+// gate 是「在等什么」的词, until 是该词对应的截止时刻 (零值 = 没有倒计时); 都由调用方
+// 先算好 (读 cand 的锁/节拍), 这里只写展示字段, 不碰调度。
 // 返回值 = 是否真的发了一条阶段事件。
-func (a *App) flowStage(id uint64, up, mod string, stage int, gate string, attempt int) bool {
+func (a *App) flowStage(id uint64, up, mod string, stage int, gate string, until time.Time, attempt int) bool {
 	a.flowMu.Lock()
 	f := a.flows[id]
 	if f == nil {
@@ -130,7 +131,7 @@ func (a *App) flowStage(id uint64, up, mod string, stage int, gate string, attem
 	if mod != "" {
 		f.Model = mod
 	}
-	f.Gate, f.Attempt = gate, attempt
+	f.Gate, f.gateUntil, f.Attempt = gate, until, attempt
 	text, said := stageMoveText(oldStage, oldUp, oldMod, stage, f.Up, f.Model, f.Logical)
 	logical := f.Logical
 	a.flowMu.Unlock()
@@ -314,7 +315,8 @@ func (o *flowObs) stage(st int) {
 
 // say 把展示阶段推到调度器当前的步骤, 一路写阶段事件。
 func (o *flowObs) say(st int) {
-	o.a.flowStage(o.id, o.up, o.model, st, o.gateNow(), o.attempt)
+	word, until := o.gateNow()
+	o.a.flowStage(o.id, o.up, o.model, st, word, until, o.attempt)
 }
 
 // outcome 记一笔候选结局事件: 「from → fail/reject(原因)」。from 取该候选结束时所在
@@ -330,26 +332,27 @@ func (o *flowObs) outcome(from int, word, param string) {
 }
 
 // gateNow 是「这一笔现在卡在哪一步」: 锁 / 退避 / 出队节拍 / 已发出。文案用与事件页
-// 同一套短词 (quota / breaker / lowperf / backoff), 不在这里写中文。
-func (o *flowObs) gateNow() string {
+// 同一套短词 (quota / breaker / lowperf / backoff / interval), 不在这里写中文; 同时给出
+// 该词对应的截止时刻, 供观测快照按它现算剩余时长 (见 flowActives), 倒计时才会逐拍走。
+func (o *flowObs) gateNow() (string, time.Time) {
 	c := o.a.candOf(o.up)
 	if c == nil {
-		return "sent"
+		return "sent", time.Time{}
 	}
 	now := time.Now()
 	if locked, left, reason := c.locked(o.model, o.group); locked {
-		return lockParam(reason, left)
+		return gateName(reason), now.Add(left)
 	}
 	c.mu.Lock()
 	paused, next := c.pauseOf(o.model), c.nextSend
 	c.mu.Unlock()
 	if paused.After(now) {
-		return "backoff " + durStr(paused.Sub(now))
+		return "backoff", paused
 	}
 	if next.After(now) {
-		return "interval " + durStr(next.Sub(now))
+		return "interval", next
 	}
-	return "sent"
+	return "sent", time.Time{}
 }
 
 func (a *App) candOf(id string) *cand {

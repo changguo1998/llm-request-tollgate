@@ -41,11 +41,14 @@ type flow struct {
 	Up        string    `json:"upstream,omitempty"` // 当前候选上游
 	Model     string    `json:"backend,omitempty"`  // 该候选的真实模型 id
 	Stage     int       `json:"stage"`
-	Attempt   int       `json:"attempt,omitempty"`    // 已试过的候选数 (含当前)
-	Gate      string    `json:"gate,omitempty"`       // 在等什么 (屏幕上那句话): sent / interval … / backoff … / quota …
-	RecvTok   int       `json:"recv_tok,omitempty"`   // 接收中: 已收到的输出 token 数 (流式估算)
-	RecvBytes int64     `json:"recv_bytes,omitempty"` // 接收中: 已转发的响应字节数 (流式)
-	RecvStart int64     `json:"recv_start,omitempty"` // 接收中: 首字节到达时刻 (Unix 毫秒)
+	Attempt   int       `json:"attempt,omitempty"` // 已试过的候选数 (含当前)
+	Gate      string    `json:"gate,omitempty"`    // 在等什么 (词): sent / interval / backoff / quota … (载荷里带剩余时长)
+	// gateUntil 是 Gate 对应时刻 (退避结束 / 锁到期 / 下次出队): 快照按它现算剩余时长,
+	// 于是链尾的倒计时每拍都在走 (与模型表的锁倒计时同口径); 内部记账, 不出 JSON。
+	gateUntil time.Time
+	RecvTok   int   `json:"recv_tok,omitempty"`   // 接收中: 已收到的输出 token 数 (流式估算)
+	RecvBytes int64 `json:"recv_bytes,omitempty"` // 接收中: 已转发的响应字节数 (流式)
+	RecvStart int64 `json:"recv_start,omitempty"` // 接收中: 首字节到达时刻 (Unix 毫秒)
 	// 三个 Slow* 是展示标记: 命中低性能阈值的哪一路, 就只把哪一处上黄 (警示, 不触发
 	// 低性能锁 —— 锁仍要窗口内所有条件齐备才算)。由 relay 实时回写
 	// (serve_resp.go: checkLowPerf):
