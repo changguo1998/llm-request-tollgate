@@ -4,96 +4,164 @@
   "connect_sec": 10,
   "response_header_sec": 120,
   "stream_idle_sec": 240,
-  "interval_sec": 0.5,
-  "sem_wait_sec": 5,
-  "queue_wait_sec": 10,
+  "interval_sec": 3,
+  "sem_wait_sec": 10,
+  "queue_wait_sec": 30,
   "concurrency_lock_sec": 3600,
-  "quota_lock_sec": 600,
+  "quota_lock_sec": 300,
   "breaker_lock_sec": 300,
+  "rate_lock_sec": 60,
   "perf_window_sec": 300,
-  "lowperf_peak_max": 5,
-  "lowperf_avg_max": 1,
-  "lowperf_rel_max": 0.2,
-  "lowperf_ttfb_max_sec": 30,
+  "lowperf_peak_max": 30,
+  "lowperf_avg_max": 20,
+  "lowperf_rel_max": 0.15,
+  "lowperf_ttfb_max_sec": 60,
   "lowperf_lock_sec": 300,
   "abort_timeout_sec": 60,
-  "lowperf_exempt": [],
+  "lowperf_exempt": ["model:example-model-2"],
   "retry_backoff_sec": [
-    10,
-    20,
-    30
+    2,
+    8,
+    20
   ],
   "sticky_ttl_sec": 300,
   "probe_enabled": true,
-  "upstreams": [
-    {
-      "id": "ustc",
-      "base_url": "https://example.invalid/v1",
-      "auth_header": "Authorization",
-      "key_env": "USTC_API_KEY",
-      "headers": {},
+
+  "quota_lock_group": "quota",
+  "rate_lock_group": "rate",
+  "concurrency_lock_group": "concurrency",
+  "breaker_lock_group": "breaker",
+  "backoff_lock_group": "backoff",
+  "lowperf_lock_group": "lowperf",
+
+  "providers": {
+    "local": {
+      "name": "local",
+      "base_url": "http://127.0.0.1:30800/v1",
+      "headers": {
+        "Authorization": "Bearer ${key}"
+      },
       "include_usage": true,
-      "priority": 5,
-      "models": [
+      "error": []
+    },
+    "ustc": {
+      "name": "ustc",
+      "base_url": "https://api.llm.ustc.edu.cn/v1",
+      "headers": {
+        "Authorization": "Bearer ${key}"
+      },
+      "include_usage": true,
+      "error": [
         {
-          "id": "deepseek-v4.1-flash",
-          "priority": 10,
-          "alias": "deepseek-v4.1-flash",
-          "billing": "deepseek",
-          "reasoning": true,
-          "thinking_level_map": {
-            "low": "low",
-            "high": "high",
-            "off": "none"
-          },
-          "context_window": 131072,
-          "max_tokens": 65536
+          "name": "quota",
+          "codes": [400, 422],
+          "keywords": ["budget_exceeded", "Budget has been exceeded!", "ExceededBudget:", "exceeded budget for model="]
         },
         {
-          "id": "qwen2.5-chat",
-          "priority": 0,
-          "alias": "qwen2.5-chat",
-          "billing": "qwen"
+          "name": "rate",
+          "codes": [429],
+          "keywords": ["Rate limit exceeded for api_key", "Limit type: requests"]
+        },
+        {
+          "name": "concurrency",
+          "codes": [429],
+          "keywords": ["Max parallel request limit reached", "max_parallel_requests"]
         }
       ]
     },
-    {
-      "id": "group",
-      "base_url": "https://example.invalid/v1",
-      "auth_header": "Authorization",
-      "key_env": "GROUP_API_KEY",
-      "headers": {},
+    "deepseek": {
+      "name": "deepseek",
+      "base_url": "https://api.deepseek.com/v1",
+      "headers": {
+        "Authorization": "Bearer ${key}"
+      },
       "include_usage": true,
-      "priority": 3,
-      "models": [
-        {
-          "id": "deepseek-v4.1-flash",
-          "priority": 20,
-          "alias": "deepseek-v4.1-flash",
-          "billing": "deepseek",
-          "reasoning": true,
-          "thinking_level_map": {
-            "low": "low",
-            "high": "high",
-            "off": "none"
-          },
-          "context_window": 131072,
-          "max_tokens": 65536
-        },
-        {
-          "id": "glm-5-lite",
-          "priority": 0,
-          "alias": "glm-5-lite",
-          "billing": "glm"
-        }
-      ]
+      "error": []
     }
-  ],
+  },
+
+  "api_keys": {
+    "local-key": {
+      "name": "local-key",
+      "env": "LOCAL_API_KEY"
+    },
+    "ustc-key": {
+      "name": "ustc-key",
+      "env": "USTC_API_KEY"
+    },
+    "deepseek-key": {
+      "name": "deepseek-key",
+      "env": "DEEPSEEK_API_KEY"
+    }
+  },
+
+  "models": {
+    "example-model-1": {
+      "name": "example-model-1",
+      "reasoning": true,
+      "thinking_level_map": {
+        "off": "none",
+        "low": "low",
+        "medium": "high",
+        "high": "high",
+        "max": "max"
+      },
+      "context_window": 1000000,
+      "max_tokens": 393216
+    },
+    "example-model-2": {
+      "name": "example-model-2",
+      "context_window": 32768,
+      "max_tokens": 32768
+    },
+    "example-model-3": {
+      "name": "example-model-3",
+      "reasoning": true,
+      "thinking_level_map": {
+        "off": "none",
+        "high": "high"
+      },
+      "context_window": 262144,
+      "max_tokens": 131072
+    }
+  },
+
+  "upstreams": {
+    "local-ex1": {
+      "provider": "local",
+      "key": "local-key",
+      "model": "example-model-2"
+    },
+    "ustc-ex1": {
+      "provider": "ustc",
+      "key": "ustc-key",
+      "model": "example-model-1"
+    },
+    "ustc-ex3": {
+      "provider": "ustc",
+      "key": "ustc-key",
+      "model": "example-model-3"
+    },
+    "deepseek-ex1": {
+      "provider": "deepseek",
+      "key": "deepseek-key",
+      "model": "example-model-1"
+    }
+  },
+
   "groups": {
-    "worker": [
-      "deepseek-v4.1-flash",
-      "glm-5-lite",
-      "qwen2.5-chat"
-    ]
+    "example-model-1": ["ustc-ex1", "deepseek-ex1"],
+    "example-model-2": ["local-ex1"],
+    "example-model-3": ["ustc-ex3"],
+    "worker": ["ustc-ex1", "deepseek-ex1", "ustc-ex3"]
+  },
+
+  "locks": {
+    "quota": [],
+    "rate": [],
+    "concurrency": [],
+    "breaker": [],
+    "backoff": [],
+    "lowperf": []
   }
 }
