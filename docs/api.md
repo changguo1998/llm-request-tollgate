@@ -235,10 +235,12 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 
 - 查询参数 `since`: 只要序号大于它的新增事件, 返回里同时给 `max_seq`, 下次轮询带上.
 - 载荷: `ver` (观测面版本 `tollgate-state/3`), `listen`, `now`, `active` (进行中请求数组),
-  `ups` (每个调度单元 `(provider, key)` 一条: `provider` / `key` 表键与显示名, `cap`
-  当前并发上限, 队列与在飞, 节拍倒计时, 各锁种状态), `cands` (每条候选 `U`: `upstream`
-  键与显示名, `provider` / `key` / `model` 三个表键, 锁状态, 性能样本与最近完成时刻),
-  `groups` (逻辑名与其候选链顺序), `events` (事件数组),
+  `cands` (每个调度单元 `(provider, key)` 一条: `id` = `provider/key`, 表键 `provider` /
+  `key` 与显示名 `provider_disp` / `key_disp` / `display`, `soft_cap` 当前并发上限,
+  `queue` / `in_flight` / `next_ms` 节拍倒计时, `err_streak` / `paused_ms` / `lock_ms` /
+  `conc_lock_ms` 汇总状态, `groups` 为锁着的锁种与剩余毫秒; 明细挂在 `models` 数组上 ——
+  每条候选 `U` 一项: `upstream` 键与显示名 `display`, 真实模型名 `model`, `queue` /
+  `fails` / `paused_ms` / `left_ms` / `why`), `events` (事件数组),
   `sticky` (各逻辑名当前的粘性偏好候选: `{逻辑名: {upstream, model, remaining_ms}}`,
   无偏好或缺省不出现; `remaining_ms` 是该偏好还能保持多久 (失效窗口剩余), 已过窗
   的偏好直接不列出 (无倒计时, 也无 `*`); 有请求进行中的逻辑名倒计时暂停并按设定值
