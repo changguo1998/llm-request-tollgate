@@ -553,6 +553,12 @@ func (m *tuiModel) saveSettings() {
 	if e == nil {
 		return
 	}
+	// v1 配置的实体表与权重由生成器写 (§9): 设置页只做只读展示, 不往配置文件里写旧形状的
+	// upstreams / aliases, 免得把运行中的配置写成加载不了的样子。
+	if e.v1 != nil {
+		e.notice("v1 配置: 设置页只读, 请改配置源文件或用生成器")
+		return
+	}
 	weightChanged := e.usable() && e.dirty
 	gateChanged := e.gateDirty
 	if !weightChanged && !gateChanged {

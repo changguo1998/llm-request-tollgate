@@ -621,17 +621,17 @@ type modelRow struct {
 	logical, up, model string
 	// display 是观测面给的候选显示名 provider-1(key-1)/model-name-1 (§6 第 4 行);
 	// 老对端没给时为空, 画的时候退回 表键/模型名。
-	display            string
-	Queue, Fails       int
-	PausedMs, LockMs   int64
-	LockWhy            string // 模型锁原因 (breaker / lowperf): 倒计时按它分色
-	Reqs               int
-	Errs               int
-	Fallbacks          int
-	Total, Cached      int
-	TtfbPts            []ttfbPoint // 窗口内各请求的首字节时延样本 (平均/谷值用)
-	PerfPts            []perfPoint // 窗口内各请求的性能样本 (r* 算术平均用)
-	Last               time.Time
+	display          string
+	Queue, Fails     int
+	PausedMs, LockMs int64
+	LockWhy          string // 模型锁原因 (breaker / lowperf): 倒计时按它分色
+	Reqs             int
+	Errs             int
+	Fallbacks        int
+	Total, Cached    int
+	TtfbPts          []ttfbPoint // 窗口内各请求的首字节时延样本 (平均/谷值用)
+	PerfPts          []perfPoint // 窗口内各请求的性能样本 (r* 算术平均用)
+	Last             time.Time
 	// forced 表示这行是「最近用过的逻辑名的配置候选」强制带进来的: 全 0 / - 也显示,
 	// 让从没进过队列的 上游/模型 也能被光标选中 (置粘性偏好) 与标记。
 	forced bool

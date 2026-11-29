@@ -292,6 +292,11 @@ func (e *tuiEditor) adjust(delta int) {
 		e.adjustGate(delta)
 		return
 	}
+	if e.v1 != nil {
+		// v1 配置里候选顺序由 groups 决定, 权重与停用标记不再是配置字段 (§9.2): 面板只读。
+		e.notice("v1 配置: 候选顺序在 groups 里, 设置页只读")
+		return
+	}
 	if !e.usable() {
 		return
 	}
