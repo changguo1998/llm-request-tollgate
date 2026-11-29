@@ -1,43 +1,36 @@
 #!/usr/bin/env python3
-"""示例版配置生成器: 从模型列表文件 + 已有配置的权重生成 upstreams.
+"""示例版配置生成器: 从模型列表文件 (fff store) 生成 v1 配置的五张实体表.
 
 这是公开仓库里的示例版, 不依赖 fff dotfiles 生态. 本机实际用的
 scripts/gen_tollgate_config.py 与它同源, 但直接读 ~/fff/config/llm-models.json
 (含 droplist 黑名单过滤、写回代理自身的 provider 条目等本机约定), 那份脚本在
 本机 dotfiles 里维护, 不进公开仓库.
 
-输入形状与 fff store 一致 (见同目录 llm-models.example.json), 权重不在 store 里:
+输入形状 (见同目录 llm-models.example.json):
     providers.<name>.baseUrl / apiKey ("$NAME" 占位符)
     providers.<name>.models[].id / contextWindow? / maxTokens? / thinkingLevelMap? / reasoning?
 
-权重从已有配置 (--cfg, 形状见 config.example.json) 的 upstreams 读, 参数可选:
-    upstreams[].priority                          = provider 权重 (负值停用整家)
-    upstreams[].models[].priority                 = 模型权重 (负值停用该模型)
-    upstreams[].models[].alias                    = 逻辑名 (缺省 = 模型 id; 旧称 group)
-    upstreams[].models[].billing                  = 额度组 (缺省 = 默认组; 旧称 billing_group)
-    不给 --cfg 或条目缺失时用缺省 (0 / 0 / 模型 id / 无).
-
-规则 (与 README -配置- 一节一致):
-    - 逻辑名 = 条目的 alias, 没有就是模型 id; 跨上游同名归并成一个别名.
-    - 候选顺序 = 模型 priority 降序, 同值看 provider 的 priority 降序, 再同值按
-      upstreams 顺序. 0 最小, 缺省即 0. 代理读取配置后按同一规则重建候选表.
-    - 模型 priority 为负: 该模型停用, 不进候选 (但仍留在 upstreams 的 models, 权重不丢).
-    - provider 的 priority 为负: 整家停用, 不进候选 (仍留在 upstreams).
-    - key_env = store 里 apiKey 占位符去掉 "$" 后的名字 ($USTC_API_KEY -> USTC_API_KEY).
-    - 额度组 = 条目的 billing, 同家同名一组, 缺省归默认组; 输出为上游
-      models 里的 billing. 上游的 models 现在固定写出 (它带着权重字段).
-    - 模型参数 (reasoning / thinkingLevelMap / contextWindow / maxTokens) 原样从
-      store 条目搬到配置 models 的 snake_case 字段 (reasoning / thinking_level_map /
-      context_window / max_tokens); 代理由 /v1/models 按逻辑名聚合并下发.
-    - groups (别名的别名, 手工维护顶层键) 从已有配置原样保留; 生成后若某组成员
-      不再是对应别名 (模型被删 / 停用), 打印警告 —— 代理加载时会因「成员不是已
-      注册逻辑名」报错拦住.
-    - 顶层 aliases 键已废弃, 不再输出 (逻辑名就写在 models[].alias 上).
+输出形状 (设计 docs/design-config-v1.md §2): providers / api_keys / models /
+upstreams / groups 五张表, locks 留空由手写. 规则:
+    - 每个 (provider, 模型) 一条 upstreams 记录, 表键 = <provider>-<模型 id>;
+      provider 与 api_keys 的表键同理 (<provider>-key).
+    - 逻辑名与候选顺序从 --cfg 继承:
+        * 旧格式配置: upstreams[].models[].alias / priority / billing (旧称 group /
+          billing_group), 候选顺序 = 模型 priority 降序 -> provider priority 降序 ->
+          store 顺序; billing 合成 locks.quota 的成员组.
+        * v1 格式配置: 直接沿用它的 groups 候选链顺序; locks 原样保留.
+      不给 --cfg 时逻辑名 = 模型 id, 候选顺序 = store 顺序.
+    - 模型负 priority / provider 负 priority (仅旧格式) 表示停用, 不进候选.
+    - key_env = store 里 apiKey 占位符去掉 "$" 后的名字 ($USTC_API_KEY -> USTC_API_KEY);
+      没有 apiKey 的 provider 跳过并告警 (v1 校验要求 env 非空).
+    - 模型参数 (reasoning / thinkingLevelMap / contextWindow / maxTokens) 原样搬到
+      models 表的 snake_case 字段; 代理由 /v1/models 按逻辑名聚合并下发.
+    - groups 里成员的候选链按旧成员顺序拼接并去重; 成员被删 / 停用的组打印警告.
 
 用法:
     python3 scripts/gen_tollgate_config.example.py                 # 读示例列表, 打印 JSON
     python3 scripts/gen_tollgate_config.example.py --list X.json   # 用自己的模型列表
-    python3 scripts/gen_tollgate_config.example.py --cfg Y.json    # 从已有配置继承权重
+    python3 scripts/gen_tollgate_config.example.py --cfg Y.json    # 从已有配置继承逻辑名与顺序
     python3 scripts/gen_tollgate_config.example.py --out out.json  # 写文件而非打印
 """
 
@@ -48,20 +41,28 @@ from pathlib import Path
 
 DEFAULT_LIST = Path(__file__).with_name("llm-models.example.json")
 
+# 旧格式配置里的权重字段名 (v1 没有 priority: 候选顺序由 groups 决定).
 PRIORITY_FIELD = "priority"
 GROUP_FIELD = "alias"
 BILLING_FIELD = "billing"
-
-# 旧字段名 (group / billing_group) 读取时兼容, 写出只用新名.
 LEGACY_GROUP_FIELD = "group"
 LEGACY_BILLING_FIELD = "billing_group"
-
-# 组 (别名的别名): 组名 -> 已注册逻辑名列表. 手工维护, 从 --cfg 原样保留.
 GROUPS_FIELD = "groups"
 
+# v1 实体表的键名.
+T_PROVIDERS = "providers"
+T_KEYS = "api_keys"
+T_MODELS = "models"
+T_UPSTREAMS = "upstreams"
+T_LOCKS = "locks"
+QUOTA_GROUP = "quota"
+
+# 认证头模板: key 在发请求时替换 (设计 §4.1).
+KEY_PLACEHOLDER = "${key}"
+AUTH_HEADER = "Authorization"
+AUTH_PREFIX = "Bearer "
+
 # 模型参数 (只对外展示, 不参与路由): store 用 camelCase, 配置用 snake_case.
-# 代理按逻辑名聚合后经 /v1/models 下发 (reasoning / thinkingLevelMap /
-# contextWindow / maxTokens).
 MODEL_PARAM_FIELDS = {
     "reasoning": "reasoning",
     "thinkingLevelMap": "thinking_level_map",
@@ -125,76 +126,212 @@ def filled_level_maps(level_maps: list) -> list[dict]:
     return filled
 
 
-def apply_filled_level_maps(upstreams: list, aliases: dict, groups: dict) -> None:
-    """按"组 / 逻辑名"作用域补齐 upstreams 里每个模型的 thinking_level_map.
+def apply_filled_level_maps(models: dict, groups: dict) -> None:
+    """按作用域补齐 models 表里每个模型的 thinking_level_map.
 
-    组展开后成员 alias 的候选合起来算一个作用域; 没被任何组引用的逻辑名自成作用域.
+    组展开后的候选合起来算一个作用域; 没被任何组引用的候选自成作用域.
     """
-    by_pair = {}
-    for upstream in upstreams:
-        for model in upstream.get("models", []):
-            by_pair[(upstream["id"], model["id"])] = model
-
     grouped = set()
     scopes = []
-    for members in groups.values():
-        grouped.update(members)
-        scopes.append(members)
-    for name in aliases:
-        if name not in grouped:
-            scopes.append([name])
+    for chain in groups.values():
+        grouped.update(chain)
+        scopes.append(chain)
+    for key in models:
+        if key not in grouped:
+            scopes.append([key])
 
-    for members in scopes:
-        pairs = [
-            (upstream, model)
-            for name in members
-            for upstream, model in aliases.get(name, [])
-            if (upstream, model) in by_pair
-        ]
-        if not pairs:
+    for chain in scopes:
+        keys = [key for key in chain if key in models]
+        if not keys:
             continue
-        filled = filled_level_maps(
-            [by_pair[pair].get("thinking_level_map") for pair in pairs]
-        )
-        for pair, one in zip(pairs, filled):
+        filled = filled_level_maps([models[key].get("thinking_level_map") for key in keys])
+        for key, one in zip(keys, filled):
             if one:
-                by_pair[pair]["thinking_level_map"] = one
+                models[key]["thinking_level_map"] = one
 
 
-def weight(
-    cfg: dict | None, upstream_id: str, model_id: str | None
-) -> tuple[int, int, str, str]:
-    """从已有配置取 (provider 优先级, 模型优先级, 逻辑名, 额度组), 缺省 (0, 0, 模型 id, 无)."""
-    prov_prio, model_prio, group, billing = 0, 0, model_id or "", ""
-    if cfg is None:
-        return prov_prio, model_prio, group, billing
-    for up in cfg.get("upstreams", []):
-        if up.get("id") != upstream_id:
-            continue
+def model_key(upstream_id: str, model_id: str) -> str:
+    """v1 表键: <provider>-<模型 id> (设计 §9.3 的迁移口径, 生成器沿用)."""
+    return f"{upstream_id}-{model_id}"
+
+
+def key_key(upstream_id: str) -> str:
+    """:v1 api_keys 表键: <provider>-key."""
+    return f"{upstream_id}-key"
+
+
+def read_json(path: Path | None) -> dict | None:
+    if path is None or not path.exists():
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def is_v1(cfg: dict | None) -> bool:
+    """v1 配置的 upstreams 是对象 (表), 旧格式是数组 (列表)."""
+    return isinstance((cfg or {}).get(T_UPSTREAMS), dict)
+
+
+def weights(cfg: dict | None) -> dict:
+    """从旧格式配置取权重: (upstream, model) -> {prio, prov_prio, group, billing}."""
+    out = {}
+    if cfg is None or is_v1(cfg):
+        return out
+    for up in cfg.get(T_UPSTREAMS, []):
+        up_id = str(up.get("id", ""))
         prov_prio = int(up.get(PRIORITY_FIELD, 0) or 0)
-        if model_id is None:
-            break
-        for m in up.get("models", []):
-            if m.get("id") != model_id:
+        for model in up.get("models", []):
+            model_id = str(model.get("id", ""))
+            group = model.get(GROUP_FIELD)
+            if group is None:
+                group = model.get(LEGACY_GROUP_FIELD)
+            billing = model.get(BILLING_FIELD)
+            if billing is None:
+                billing = model.get(LEGACY_BILLING_FIELD)
+            out[(up_id, model_id)] = {
+                "prio": int(model.get(PRIORITY_FIELD, 0) or 0),
+                "prov_prio": prov_prio,
+                "group": group.strip() if isinstance(group, str) and group.strip() else "",
+                "billing": billing.strip()
+                if isinstance(billing, str) and billing.strip()
+                else "",
+            }
+        # 只有 provider 权重: 模型条目缺失时用缺省, 这里不必单独记.
+    return out
+
+
+def v1_chains(cfg: dict | None) -> dict[str, list[str]]:
+    """从 v1 配置取 groups 候选链 (组名 -> U 键列表), 链里已失效的键由调用方过滤."""
+    if cfg is None or not is_v1(cfg):
+        return {}
+    groups = cfg.get(GROUPS_FIELD, {})
+    if not isinstance(groups, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for name, chain in groups.items():
+        if not isinstance(chain, list):
+            continue
+        out[str(name)] = [str(u) for u in chain]
+    return out
+
+
+def v1_upstream_ids(cfg: dict | None) -> dict[str, tuple[str, str]]:
+    """v1 配置里 U 键 -> (provider, model) 表键."""
+    out: dict[str, tuple[str, str]] = {}
+    if cfg is None or not is_v1(cfg):
+        return out
+    for u, entry in cfg.get(T_UPSTREAMS, {}).items():
+        if not isinstance(entry, dict):
+            continue
+        out[str(u)] = (str(entry.get("provider", "")), str(entry.get("model", "")))
+    return out
+
+
+def build(list_path: Path, cfg_path: Path | None) -> tuple[dict, list[str]]:
+    data = json.loads(list_path.read_text(encoding="utf-8"))
+    providers = data["providers"]
+    cfg = read_json(cfg_path)
+    w = weights(cfg)
+    old_groups = groups_of(cfg) if not is_v1(cfg) else {}
+    chains = v1_chains(cfg)
+    v1_ups = v1_upstream_ids(cfg)
+
+    out: dict = {T_PROVIDERS: {}, T_KEYS: {}, T_MODELS: {}, T_UPSTREAMS: {}, GROUPS_FIELD: {}}
+    warnings: list[str] = []
+    # 候选条目: (逻辑名, U 键, 模型权重, provider 权重, 出现序, 模型 id)
+    rows = []
+    billing: dict[str, list[str]] = {}
+    for order, (up_id, prov) in enumerate(providers.items()):
+        env = str(prov.get("apiKey", "")).lstrip("$")
+        if not env:
+            warnings.append(f"provider {up_id}: store 里没有 apiKey, 已跳过")
+            continue
+        out[T_PROVIDERS][up_id] = {
+            "name": up_id,
+            "base_url": prov["baseUrl"],
+            "headers": {AUTH_HEADER: AUTH_PREFIX + KEY_PLACEHOLDER},
+        }
+        out[T_KEYS][key_key(up_id)] = {"env": env}
+        for model in prov.get("models", []):
+            model_id = str(model["id"])
+            key = model_key(up_id, model_id)
+            item = {"name": model_id}
+            for src, dst in MODEL_PARAM_FIELDS.items():
+                if src in model:
+                    item[dst] = model[src]
+            out[T_MODELS][key] = item
+            out[T_UPSTREAMS][key] = {
+                "provider": up_id,
+                "key": key_key(up_id),
+                "model": key,
+            }
+            one = w.get((up_id, model_id), {})
+            prio = int(one.get("prio", 0))
+            prov_prio = int(one.get("prov_prio", 0))
+            if prio < 0 or prov_prio < 0:
+                continue  # 负优先级: 停用, 不进候选
+            rows.append(
+                (one.get("group") or model_id, key, prio, prov_prio, order, model_id)
+            )
+            if one.get("billing"):
+                billing.setdefault(one["billing"], []).append(key)
+
+    if chains:
+        # v1 输入: 候选顺序与逻辑名沿用已有 groups (链里失效的键过滤 + 告警).
+        for name, chain in chains.items():
+            kept = []
+            for u in chain:
+                if u in out[T_UPSTREAMS]:
+                    kept.append(u)
+                    continue
+                warnings.append(f"group {name}: 候选 {u} 已不存在, 已从链里去掉")
+            if kept:
+                out[GROUPS_FIELD][name] = kept
+        in_group = {u for chain in out[GROUPS_FIELD].values() for u in chain}
+        for order, (up_id, prov) in enumerate(providers.items()):
+            for model in prov.get("models", []):
+                key = model_key(up_id, str(model["id"]))
+                if key in in_group or key not in out[T_UPSTREAMS]:
+                    continue
+                out[GROUPS_FIELD].setdefault(str(model["id"]), []).append(key)
+        if is_v1(cfg) and cfg.get(T_LOCKS):
+            out[T_LOCKS] = cfg[T_LOCKS]
+    else:
+        # 旧格式输入 (或没有 --cfg): 按权重排候选链, 同名逻辑名归并.
+        for row in sorted(rows, key=lambda r: (-r[2], -r[3], r[4])):
+            logical, key = row[0], row[1]
+            out[GROUPS_FIELD].setdefault(logical, []).append(key)
+        # 旧 groups (别名的别名): 按成员顺序展开候选链并去重.
+        for name, members in old_groups.items():
+            if name in out[GROUPS_FIELD]:
+                warnings.append(f"group {name}: 与逻辑名重名, 已跳过")
                 continue
-            model_prio = int(m.get(PRIORITY_FIELD, 0) or 0)
-            g = m.get(GROUP_FIELD)
-            if g is None:
-                g = m.get(LEGACY_GROUP_FIELD)
-            if isinstance(g, str) and g.strip():
-                group = g.strip()
-            b = m.get(BILLING_FIELD)
-            if b is None:
-                b = m.get(LEGACY_BILLING_FIELD)
-            if isinstance(b, str) and b.strip():
-                billing = b.strip()
-            break
-        break
-    return prov_prio, model_prio, group, billing
+            chain, seen = [], set()
+            for member in members:
+                for u in out[GROUPS_FIELD].get(member, []):
+                    if u in seen:
+                        continue
+                    seen.add(u)
+                    chain.append(u)
+            if chain:
+                out[GROUPS_FIELD][name] = chain
+            else:
+                warnings.append(f"group {name}: 成员都不在了, 已跳过")
+        if billing:
+            out[T_LOCKS] = {QUOTA_GROUP: [billing[name] for name in sorted(billing)]}
+            out["quota_lock_group"] = QUOTA_GROUP
+
+    # 旧组里成员的候选链可能为空 (全部停用): 打印出来, 代理加载时会报错.
+    for name, members in old_groups.items():
+        missing = [m for m in members if m not in out[GROUPS_FIELD]]
+        if missing:
+            warnings.append(f"group {name}: member(s) no longer an alias: {', '.join(missing)}")
+
+    apply_filled_level_maps(out[T_MODELS], out[GROUPS_FIELD])
+    return out, warnings
 
 
 def groups_of(cfg: dict | None) -> dict[str, list[str]]:
-    """从已有配置取 groups (组名 -> 成员逻辑名列表), 原样保留; 空 / 缺省返回空表."""
+    """从旧格式配置取 groups (组名 -> 成员逻辑名列表), 原样保留; 空 / 缺省返回空表."""
     groups = (cfg or {}).get(GROUPS_FIELD, {})
     if not isinstance(groups, dict):
         return {}
@@ -206,97 +343,23 @@ def groups_of(cfg: dict | None) -> dict[str, list[str]]:
     return out
 
 
-def build(list_path: Path, cfg_path: Path | None) -> tuple[dict, list[str]]:
-    data = json.loads(list_path.read_text(encoding="utf-8"))
-    providers = data["providers"]
-    cfg = (
-        json.loads(cfg_path.read_text(encoding="utf-8"))
-        if cfg_path is not None and cfg_path.exists()
-        else None
-    )
-
-    # (逻辑名, 上游 id, 真实模型 id, 模型权重, provider 权重, 出现序)
-    rows = []
-    for order, (up_id, prov) in enumerate(providers.items()):
-        for model in prov.get("models", []):
-            model_id = model["id"]
-            prov_prio, model_prio, group, _ = weight(cfg, up_id, model_id)
-            if prov_prio < 0 or model_prio < 0:
-                continue  # 负优先级: 模型或整家停用, 不进候选
-            rows.append(
-                (group or model_id, up_id, model_id, model_prio, prov_prio, order)
-            )
-
-    aliases: dict[str, list[list[str]]] = {}
-    for row in sorted(rows, key=lambda r: (-r[3], -r[4], r[5])):
-        logical, up_id, model_id, _, _, _ = row
-        aliases.setdefault(logical, []).append([up_id, model_id])
-
-    upstreams = []
-    for up_id, prov in providers.items():
-        prov_prio, _, _, _ = weight(cfg, up_id, None)
-        models = []
-        for model in prov.get("models", []):
-            _, model_prio, group, billing = weight(cfg, up_id, model["id"])
-            item = {
-                "id": model["id"],
-                PRIORITY_FIELD: model_prio,
-                GROUP_FIELD: group or model["id"],
-            }
-            if billing:
-                item[BILLING_FIELD] = billing
-            for src, dst in MODEL_PARAM_FIELDS.items():
-                if src in model:
-                    item[dst] = model[src]
-            models.append(item)
-        entry = {
-            "id": up_id,
-            "base_url": prov["baseUrl"],
-            "auth_header": "Authorization",
-            "key_env": str(prov.get("apiKey", "")).lstrip("$"),
-            "headers": {},
-            "include_usage": True,
-            PRIORITY_FIELD: prov_prio,
-            "models": models,
-        }
-        upstreams.append(entry)
-
-    out: dict = {
-        "upstreams": upstreams
-    }  # 顶层 aliases 键已废弃, 逻辑名在 models[].alias 上
-    warnings: list[str] = []
-    groups = groups_of(cfg)
-    # 组只能在生成的别名集合里引用成员: 成员被删 / 停用后不再是别名, 警告但保留原样
-    # (代理加载时会显式报错, 别在这里静默改掉手工维护的列表).
-    if groups:
-        out[GROUPS_FIELD] = groups
-        alias_ids = set(aliases)
-        for g, members in groups.items():
-            missing = [m for m in members if m not in alias_ids]
-            if missing:
-                warnings.append(
-                    f"group {g}: member(s) no longer an alias: {', '.join(missing)}"
-                )
-    # 每个上游模型的 thinking_level_map 按所在组 / 逻辑名补齐: 组里有人支持的等级,
-    # 不支持的候选指向更高的最低等级; 全组都显式 null 的等级保持 null.
-    apply_filled_level_maps(upstreams, aliases, groups)
-    return out, warnings
-
-
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument(
         "--list", default=str(DEFAULT_LIST), help="模型列表 JSON (缺省示例文件)"
     )
-    ap.add_argument("--cfg", default="", help="已有配置 JSON (缺省无, 权重用缺省)")
+    ap.add_argument("--cfg", default="", help="已有配置 JSON (旧格式或 v1 格式)")
     ap.add_argument("--out", default="", help="写到文件而非 stdout")
+    ap.add_argument(
+        "--dry-run", action="store_true", help="只打印, 不写文件 (与不给 --out 同义)"
+    )
     args = ap.parse_args()
 
     out, warnings = build(Path(args.list), Path(args.cfg) if args.cfg else None)
     text = json.dumps(out, indent=2, ensure_ascii=False, sort_keys=True) + "\n"
     for w in warnings:
         print(f"注意: {w}", file=sys.stderr)
-    if args.out:
+    if args.out and not args.dry_run:
         Path(args.out).write_text(text, encoding="utf-8")
         print(f"已写入 {args.out}", file=sys.stderr)
     else:
