@@ -236,7 +236,9 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 - 查询参数 `since`: 只要序号大于它的新增事件, 返回里同时给 `max_seq`, 下次轮询带上.
 - 载荷: `ver` (观测面版本 `tollgate-state/3`), `listen`, `now`, `active` (进行中请求数组),
   `cands` (每个调度单元 `(provider, key)` 一条: `id` = `provider/key`, 表键 `provider` /
-  `key` 与显示名 `provider_disp` / `key_disp` / `display`, `soft_cap` 当前并发上限,
+  `key` 与显示名 `provider_disp` / `key_disp` / `display`, `key_count` 是该供应商被几把
+  api_key 引用 (界面据此省略单 key 供应商的 `(key)`; 缺省 = 老对端没给, 按多把处理),
+  `soft_cap` 当前并发上限,
   `queue` / `in_flight` / `next_ms` 节拍倒计时, `err_streak` / `paused_ms` / `lock_ms` /
   `conc_lock_ms` 汇总状态, `groups` 为锁着的锁种与剩余毫秒; 明细挂在 `models` 数组上 ——
   每条候选 `U` 一项: `upstream` 键与显示名 `display`, 真实模型名 `model`, `queue` /
