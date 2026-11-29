@@ -14,7 +14,7 @@ llm-request-tollgate 是本机 (或内网) 运行的 LLM 请求代理, 持有**�
 - 对外隐藏真实上游: 响应里 `model` 改回逻辑名, `GET /v1/models` 不暴露上游清单.
 - 日志 (`var/requests.jsonl` 及跨天归档) 含请求明细与 token 用量, 属于敏感数据, 应与
   密钥同等对待; 观测面 `/state` 只读且不落盘.
-- 锁 / 退避状态落盘 `var/gate-state.json`, 仅本机可写.
+- 锁 / 退避状态落盘 `var/gate-state-2.json`, 仅本机可写.
 
 ## 支持版本
 

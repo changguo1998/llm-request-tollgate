@@ -15,7 +15,8 @@
 | `/v1/models` | GET | 逻辑模型名清单 + 聚合后的模型参数 (不暴露真实上游 id) | 客户端与运维 |
 | `/version` | GET | 构建版本号 (编译期注入或嵌入的 git 提交) | 运维 |
 | `/state` | GET | 只读观测面: 进行中的请求 + 候选调度状态 + 事件 | 运维 (TUI) |
-| `/unlock` | POST | 调试用强制解锁: 清掉内存里的锁与失败计数. query: `upstream` (+ `model`, 只清该 上游/模型 的熔断锁与退避) / `upstream` + `group` (只清该记账组的额度锁, `def` = 默认组; `group` 不能单独给, 否则 400) / `upstream` 单独 (清该上游全部锁) / 都不给 (清全部候选) | 运维 (调试) |
+| `/unlock` | POST | 调试用强制解锁: 清掉候选的锁与失败计数. query 按 U 键过滤: `upstream` (U 键, 如 `u111`) 单独 = 清该候选全部锁; 再加 `model` (真实模型名) 只清该模型的候选; `kind` 只清某个锁种 (`quota` / `rate` / `concurrency` / `breaker` / `backoff` / `lowperf`); 都不给 = 清全部候选 | 运维 (调试) |
+| `/cap/reset` | POST | 把某调度单元的并发上限重置成配置声明值并落盘. query: `provider` + `key` (两个都得给, 缺一个 400) | 运维 (第 1 页 `R` 键) |
 | `/sticky` | POST | 人工改粘性偏好: query `logical` + `upstream` (+ `model`, 省略取该上游首个) 置一次; 不给 `upstream` 则清除 (`logical` 省略清全部) | 运维 |
 
 其余路径一律 404 `not_found`. base URL 是配置里的 `listen` (缺省
@@ -25,15 +26,15 @@
 
 ### 2.1 认证: 客户端凭据一律替换
 
-以下请求头若客户端带来会被整体删除, 换成代理配置的凭据 (上游记录的 `auth_header` +
-key):
+以下请求头若客户端带来会被整体删除, 换成代理配置的凭据 (`providers[].headers` 里的
+`${key}` 模板):
 
 `Authorization` / `Api-Key` / `X-Api-Key` / `api-key` / `X-Goog-Api-Key` /
 `Proxy-Authorization`
 
-- 上游 key 只存环境变量 (`key_env`), 代理启动 / 热加载时从环境取, 不落盘.
-- 认证头里的 scheme: 缺省对 `Authorization` 用 `Bearer `, 其他头 (api-key 这类) 放裸
-  key; 可用上游配置的 `key_prefix` 覆盖.
+- 上游 key 只存环境变量 (`api_keys[].env`), 代理启动 / 热加载时从环境取, 不落盘.
+- 认证头由 `headers` 的模板给出: 缺省 `"Authorization": "Bearer ${key}"`; 不用
+  `Bearer` 的网关 (如 `api-key`) 写 `{"api-key": "${key}"}`. 一个 provider 可以写多个头.
 - 客户端发什么 key 都行, 代理不校验 (就没有"客户把自己的 key 打到上游"这回事).
 
 ### 2.2 请求头处理
@@ -116,39 +117,40 @@ key):
   (缺省 300s) 偏好作废, 下笔按配置优先级重选并重新建立. 缓存不因每笔都从配置第一候选开始
   而在候选间反复横跳. 组名同样有自己的粘性偏好
   (记忆的是展开后候选链里的落点).
-- 每个候选走一遍闸门: 等并发信号量 (`sem_wait_ms`, 缺省 5s) -> 进上游流量队列 (出队
-  节拍 `interval_ms`, 缺省 500ms) -> 进该模型队列 (只在熔断锁 / 退避时等) -> 发送.
+- 每个候选走一遍闸门: 等并发信号量 (`sem_wait_sec`, 缺省 5s) -> 进调度单元队列 (出队
+  节拍 `interval_sec`, 缺省 0.5s, 或按该 key 的 `rpm_limit`) -> 进该模型队列 (只在熔断锁 / 退避时等) -> 发送.
 - 换候选就重新给这几段等待, **没有整请求总预算**.
 - 换候选时机: 只有上游返回 200 算成功; 其余状态码 (3xx / 4xx 含 429 / 5xx) 与首字节前的
   传输失败都进候选分支, 由错误规则判类后决定加锁、退避还是换下一个.
 - 全部候选失败: 保留最近一次错误 (状态码 / 头 / 体) 原样透传; 如果请求根本没发出去
   (被锁 / 排队超时 / 信号量超时), 就合成 429 说明原因 (见 5.2).
-- 锁的粒度: 额度锁该模型所属的记账组 (`quota_lock_ms`, 缺省 10min, 额度按组共享,
-  一个上游可以有多组); 熔断只锁出错的 `上游/模型` (`breaker_lock_ms`, 缺省 5min);
-  低性能锁 (`lowperf_lock_ms`, 缺省 5min) 同样只锁 `上游/模型` —— 最近
-  `perf_window_sec` (缺省 5min) 内, 低吞吐 或 高延迟 任一命中即触发:
+- 锁的粒度: 默认锁单条候选 (U = provider + key + model), 可以按 `locks` 的组放大;
+  六种锁 (`quota` / `rate` / `concurrency` / `breaker` / `backoff` / `lowperf`) 的时长见
+  §3.1, 额度锁缺省 600s, 熔断与低性能锁缺省 300s. 低性能锁的判定窗口是
+  `perf_window_sec` (缺省 300s): 低吞吐 或 高延迟 任一命中即触发 ——
   低吞吐 = 每请求性能值 r* = (c/d)·(c/b)^(-g) (缺响应字节或缺参数退原始解码速率) 的窗口
   峰值低于 `lowperf_peak_max` (缺省 5) 且窗口平均低于 `lowperf_avg_max` (缺省 1),
   且窗口 r* 平均 / 历史 r* 平均低于 `lowperf_rel_max` (缺省 0.2); 历史 = 各笔 r* 的
-  累加平均, 随 `gate-state.json` 落盘 (与锁共用, 最多每 10s 合并写一次), 重启不清零; 样本只取能拆出
+  累加平均, 随 `gate-state-2.json` 落盘 (与锁共用, 最多每 10s 合并写一次), 重启不清零; 样本只取能拆出
   解码段的流式成功请求, 窗口或历史不足 2 笔都不判低吞吐; 高延迟 = 窗口内平均首字节
-  时延超过 `lowperf_ttfb_max_ms` (ms; 缺省 0 = 关闭该项, 同样不足 2 笔不判). 豁免名单
-  `lowperf_exempt` (真实模型 id 数组) 内的模型不参与判定, 永不触发低性能锁. 同家别的
-  模型照常发送. 锁与历史性能样本落盘到日志同目录 `gate-state.json`, 重启仍生效.
+  时延超过 `lowperf_ttfb_max_sec` (秒; 未写或非正值 = 关闭该项, 同样不足 2 笔不判). 豁免名单
+  `lowperf_exempt` (带层级前缀的写法, 如 `model:<模型键>` / `provider:p1`) 内的条目不参与
+  判定, 永不触发低性能锁. 同家别的候选照常发送. 锁与历史性能样本落盘到日志同目录
+  `gate-state-2.json`, 重启仍生效.
    锁到期后默认**不直接放行**: 先由恢复探测 (内置 `max_tokens=1` 最小请求) 验证可达性,
    探测通过才解锁, 失败按原锁时长重锁 (`probe_enabled`, 缺省开; 命中恢复态的真实请求也会
    补触发一笔探测, 但请求本身仍按锁定进下一候选). 探测沿用触发锁的那笔请求的接口
    (`chat/completions` 或 `/responses`), 不计入吞吐 / 性能样本. 低性能锁的探测还要过
-   `lowperf_ttfb_max_ms` 时延门槛 (超限视为失败重锁), 且解锁后一个观察窗口内再次变慢时,
+   `lowperf_ttfb_max_sec` 时延门槛 (超限视为失败重锁), 且解锁后一个观察窗口内再次变慢时,
    重锁时长逐次翻倍 (基础 ×2/×4/×8 封顶) —— 免得「放行一笔又锁上」的周期抖动.
 
 **流式打断** (`abort_timeout_sec`, 缺省 60s, 0 = 关闭): 只对流式请求生效, 转发过程中
 每约 200ms 判一次 —— 当解码时长 (从首字节起算, 不是 TTFB) 超过打断超时, 且实时性能
 (r*, 与低性能锁同一口径) 低于 `lowperf_avg_max`、并且低于历史平均的 `lowperf_rel_max`
 倍时 (历史样本不足 2 笔不判), 主动掐断这条流: 客户端收到一条 `event: error` 后关流
-(HTTP 状态保持 200, 头已发出, 见 §5.4), 该 `上游/模型` 按低性能锁形态加锁
-(`lowperf_lock_ms`, 走观察期翻倍), 但**这次请求的性能样本不计入历史** —— 免得越打断
-历史平均越低、相对门槛越宽. 豁免名单 `lowperf_exempt` 同样生效; 已在低性能锁内的模型
+(HTTP 状态保持 200, 头已发出, 见 §5.4), 该候选按低性能锁形态加锁
+(`lowperf_lock_sec`, 走观察期翻倍), 但**这次请求的性能样本不计入历史** —— 免得越打断
+历史平均越低、相对门槛越宽. 豁免名单 `lowperf_exempt` 同样生效; 已在低性能锁内的候选
 不重复加锁.
 
 ## 5. 代理合成的错误
@@ -209,10 +211,10 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 
 ### 6.1 GET /v1/models
 
-返回逻辑名清单 (排序), 不暴露真实上游与凭据. 组 (别名的别名, `groups`) 展开成普通
-逻辑名, 一并列出. 每个条目先是 OpenAI 标准字段: `id` / `object` (`model`) /
+返回逻辑名清单 (排序), 不暴露真实上游与凭据. `groups` 的键就是逻辑名 (没进组的 U
+会自动补组), 一并列出. 每个条目先是 OpenAI 标准字段: `id` / `object` (`model`) /
 `created` (恒 `0`) / `owned_by` (恒 `tollgate`); 之后附按逻辑名聚合的模型参数, 来源是
-配置 `upstreams[].models[]` 的 `reasoning` / `thinking_level_map` / `context_window` /
+配置 `models` 表的 `reasoning` / `thinking_level_map` / `context_window` /
 `max_tokens`. 官方 OpenAI 列表不含推理等级, 这些扩展键是本地约定, 客户端通常会忽略:
 
 - `reasoning`: 任一候选声明支持思考即为 `true`.
@@ -232,10 +234,11 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 调度, 重启即清空; 消费方是 TUI, 也可给别的工具读.
 
 - 查询参数 `since`: 只要序号大于它的新增事件, 返回里同时给 `max_seq`, 下次轮询带上.
-- 载荷: `ver` (观测面版本), `listen`, `now`, `active` (进行中请求数组), `cands`
-  (每上游一条: 队列长 / 在飞 / 并发上限 / 是否在试探 / 连续错误数 / 退避剩余 / 锁剩余
-  / 锁原因 / 各记账组的额度锁 (`groups`: 组名 + 锁剩余, 按配置顺序) / 模型级定时锁
-  (`models[].why`: `breaker` 熔断 / `lowperf` 低性能) / 距下次节拍), `events` (事件数组),
+- 载荷: `ver` (观测面版本 `tollgate-state/3`), `listen`, `now`, `active` (进行中请求数组),
+  `ups` (每个调度单元 `(provider, key)` 一条: `provider` / `key` 表键与显示名, `cap`
+  当前并发上限, 队列与在飞, 节拍倒计时, 各锁种状态), `cands` (每条候选 `U`: `upstream`
+  键与显示名, `provider` / `key` / `model` 三个表键, 锁状态, 性能样本与最近完成时刻),
+  `groups` (逻辑名与其候选链顺序), `events` (事件数组),
   `sticky` (各逻辑名当前的粘性偏好候选: `{逻辑名: {upstream, model, remaining_ms}}`,
   无偏好或缺省不出现; `remaining_ms` 是该偏好还能保持多久 (失效窗口剩余), 已过窗
   的偏好直接不列出 (无倒计时, 也无 `*`); 有请求进行中的逻辑名倒计时暂停并按设定值
@@ -255,7 +258,7 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
   重试就多一段), 每段带 `upstream` / `backend` / `segs` (该段各阶段已结算耗时, 秒, 下标 =
   `stage`) / `cur` (当前阶段, `-1` = 该段已结束) / `cur_at` (当前阶段进入时刻, Unix 毫秒,
   TUI 用它现算正在走的那一格) / `stop` (失败停在哪个阶段) / `fail` (结局词
-  `fail(502)` / `reject(quota 05:00)`); 观测面版本 `tollgate-state/2`.
+  `fail(502)` / `reject(quota 05:00)`); 观测面版本 `tollgate-state/3`.
 "- `events` 每条: `seq` / `ts` / `kind` / `req` (跨重启唯一的请求编号, 省略 = 不挂某笔请求) /
   `logical` / `upstream` / `model` / `msg`. `kind`: `stage` (请求阶段战报, 短词链
   `from(参数) → to(参数)`: 进 sem 是 `new(逻辑名) / switch(新候选) / retry(候选) → sem(供应商)`, 之后
@@ -283,7 +286,7 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 { "version": "1fc741d" }
 ```
 
-- `version`: 语义化版本号 (当前 `1.0.0`), 定义在 `src/version.go` 的 `var version`,
+- `version`: 语义化版本号 (当前 `1.0.7`), 定义在 `src/version.go` 的 `var version`,
   随代码变更递增 (规则见根目录 AGENTS.md); 常规构建直接用源码里的版本,
   发布构建可用 `make VERSION=x build` 覆盖注入, 都不经 make 时回退为二进制嵌入的
   git 提交号, 都拿不到写 `dev`.
