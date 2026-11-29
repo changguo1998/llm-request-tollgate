@@ -117,12 +117,16 @@ func markCell(row []string, i int) []string {
 	return out
 }
 
-// upstreamRow 拼上游表的一行: 上游名 (§6 显示名, 不是表键) / 当前并发上限 /
+// upstreamRow 拼上游表的一行: 上游名 (§6 显示名, 不是表键) / 在飞数与当前上限 /
 // 排队 (带下一个发车时刻) / 错误 / 各锁种的剩余时间; 没锁的锁种格留空, 各行列数一致。
 func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
-	// 并发列只显示当前上限一个数 (§6 第 2 行): 在飞数与试探标记都不在这里, 声明值只在
-	// 第 3 页的设置页看。
-	conc := strconv.Itoa(cand.SoftCap)
+	// 并发列写 在飞数/已探测出的上限 (§6 第 2 行): 当前并发始终显示, 超发试探那笔
+	// 不占槽位, 单独标黄字 (+1); 配置声明的 concurrency 只在第 3 页的设置页看。
+	conc := strconv.Itoa(cand.InFlight)
+	if cand.Probing {
+		conc += tuiYell + "(+1)" + tuiReset
+	}
+	conc += "/" + strconv.Itoa(cand.SoftCap)
 	queue := strconv.Itoa(cand.Queue)
 	if cand.Queue > 0 && cand.NextMs > 0 {
 		// 排队的下一个发车时刻直接跟在队数后面 (1/1.0s), 不加方括号: 省两格且列宽稳定。
@@ -171,8 +175,8 @@ func (m *tuiModel) schedName(cand candView) string {
 func upstreamCols(kinds []string) []tuiCol {
 	cols := []tuiCol{
 		{"供应商", tuiWidth("供应商"), true, false, 4},
-		// 并发列只放当前上限一个数 (§6 第 2 行): 基准 3 格够写三位数, 更大的上限按内容撑宽。
-		{"并发", 3, true, true, 2},
+		// 并发列基准 8 格: 容得下 "3(+1)/10" 这种带超发试探标记的写法 (不写声明值)。
+		{"并发", 8, true, true, 2},
 		// 排队列最小 6 格: 容得下 "1/1.0s" 这种带等节拍的写法, 不被压成半截。
 		{"排队", 6, true, true, 1},
 		{"错误", tuiWidth("错误"), true, true, 2},

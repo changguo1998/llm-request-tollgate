@@ -961,9 +961,9 @@ func TestColorStandard(t *testing.T) {
 			t.Errorf("缺少按标准上色的单元格 %q", want)
 		}
 	}
-	// 并发列只显示当前上限, 试探中的 (+1) 已去掉。
-	if strings.Contains(raw, "(+1)") {
-		t.Error("并发列不该再标试探中的 (+1)")
+	// 并发列写在飞数与已探测出的上限 (在飞 0), 试探中的那笔标黄字 (+1)。
+	if !strings.Contains(raw, tuiYell+"(+1)"+tuiReset) {
+		t.Error("试探中的 (+1) 应标黄字")
 	}
 }
 

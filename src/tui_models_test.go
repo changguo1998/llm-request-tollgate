@@ -285,7 +285,7 @@ func TestModelsLastCellHighlight(t *testing.T) {
 }
 
 // 第 1 页上游表: 锁列取各行锁着的锁种并集, 同一锁种在所有行占同一列, 没锁的格留空;
-// 队列后面跟下一个发车时刻; 试探中的行不再标 (+1) (并发列只显示当前上限)。
+// 队列后面跟下一个发车时刻; 并发列写在飞数与已探测出的上限, 试探中的那笔标黄字 (+1)。
 func TestDrawModelsUpstreamTable(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.cols = 200
@@ -302,14 +302,15 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	c := &tuiCanvas{cols: m.cols}
 	m.drawModelsBody(c)
 	out := stripANSI(c.b.String())
-	for _, want := range []string{"u1", "u2", "3/12s", "01:00", "30s", "02:00",
+	for _, want := range []string{"u1", "u2", "2/3", "1(+1)/2", "3/12s", "01:00", "30s", "02:00",
 		"供应商", "并发", "排队", "错误", lockQuota, lockRate, lockLowPerf} {
 		if !strings.Contains(out, want) {
 			t.Errorf("上游表缺少 %q:\n%s", want, out)
 		}
 	}
-	if strings.Contains(out, "(+1)") {
-		t.Error("并发列只显示当前上限, 不该再标试探中的 (+1)")
+	// 试探标记用黄字: 不占槽位的那一笔单独标出来。
+	if !strings.Contains(c.b.String(), tuiYell+"(+1)"+tuiReset) {
+		t.Errorf("试探中的 (+1) 应标黄字:\n%q", c.b.String())
 	}
 	// 列并集按锁种固定顺序: quota / rate / lowperf; 每行都补齐到 4+3 格。
 	kinds := upstreamLockKinds(m.pulse.Cands)
