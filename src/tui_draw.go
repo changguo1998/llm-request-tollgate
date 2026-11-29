@@ -19,11 +19,27 @@ func (m *tuiModel) draw() string {
 	// 版式: 标题 / 实时状态 / 统计状态 / 页签 / 内容 / (第 1 页的操作反馈行) / (设置页的
 	// 底部信息区, 0 到 N 行) / 键位 (贴底); 反馈行只有第 1 页有 (解锁与粘性的结果),
 	// 信息区只有设置页有, 两者占的行都在 body 里预先扣掉。
-	// 上游状态并进第 1 页正文。上游专属色按上游表的固定顺序分配, 各页同色; 红黄绿的正色
-	// 留给状态, 上游用的是它们的亮色变体。
-	m.upColors = make(map[string]string, len(m.pulse.Cands))
-	for i, cand := range m.sortedCands() {
-		m.upColors[cand.ID] = upPalette[i%len(upPalette)]
+	// 上游状态并进第 1 页正文。专属色分两套队列: 供应商一色 (同一家的调度单元同色),
+	// api_key 一色 (同一家之内各 key 不同色, 每家从队首取起)。红黄绿的正色留给状态。
+	// 颜色表同时登记表键与显示名: 表格按表键查, 事件文案只有拼好的显示名。
+	cands := m.sortedCands()
+	m.upColors = make(map[string]string, len(cands)*2)
+	m.keyColors = make(map[string]string, len(cands)*2)
+	provSeen := map[string]bool{}
+	keySeen := map[string]int{} // provider -> 该家已分到几个 key 色 (每家从队首取起)
+	for _, cand := range cands {
+		if cand.Provider != "" && !provSeen[cand.Provider] {
+			provSeen[cand.Provider] = true
+			col := provPalette[(len(provSeen)-1)%len(provPalette)]
+			colorize(m.upColors, cand.Provider, cand.ProviderDisp, col)
+		}
+		if cand.Key != "" {
+			if _, ok := m.keyColors[cand.Key]; !ok {
+				n := keySeen[cand.Provider]
+				keySeen[cand.Provider] = n + 1
+				colorize(m.keyColors, cand.Key, cand.KeyDisp, keyPalette[n%len(keyPalette)])
+			}
+		}
 	}
 	// 逻辑名专属色: 配置里的逻辑名 (含组名) 按窗口内请求的衰减权重降序分色 (同权重按
 	// 字典序), 与上游的分配互不影响, 留给各页的名称单元格 (目前是 events 页的标识列)。
@@ -127,16 +143,11 @@ func (m *tuiModel) hint() string {
 	}
 	if m.tab == tabSettings {
 		plus := "调值"
-		eqHint := "= 提示" // 权重面板的 = 只提示用 +/-, 不开输入
+		eqHint := "= 输入" // 全局参数面板: = 在原数值处原位输入
 		if e := m.prio; e != nil && e.focus == 0 {
-			if p := e.pickAt(e.modelSel); p != nil && p.isGroup {
-				plus = "组内移成员" // 光标在组行上: +/- 是调组成员顺序, 不是调权重
-			}
+			plus, eqHint = "组内移成员", "= 提示" // 分组面板: +/- 调组内顺序, = 只提示
 		}
-		if e := m.prio; e != nil && e.focus == 2 {
-			eqHint = "= 输入" // 全局参数面板: = 在原数值处原位输入
-		}
-		return "  m/p/g 换面板  j/k 移动  +/- " + plus + "  " + eqHint + "  s 保存并生成" +
+		return "  g/m 换面板  j/k 移动  +/- " + plus + "  " + eqHint + "  s 保存" +
 			"  h 热加载  q 退出  (" + m.prioHint() + ")"
 	}
 	base := "  1-3 或 Tab 切页   up/down/PgUp/PgDn 滚动   r 重读日志   q 退出"
@@ -182,15 +193,15 @@ func (m *tuiModel) flowMsgLine() string {
 	return col + tuiIndent + m.flowMsg + tuiReset
 }
 
-// prioHint 是 settings 页提示行右侧那句: 改的是哪份 store。
+// prioHint 是 settings 页提示行右侧那句: 改的是哪份配置文件。
 func (m *tuiModel) prioHint() string {
 	if m.prio == nil {
 		return "未装载"
 	}
 	if m.prio.err != "" {
-		return "store 读不到"
+		return "配置读不到"
 	}
-	return filepath.Base(m.prio.path)
+	return filepath.Base(m.prio.config)
 }
 
 // uptime 是顶栏「运行」的时长: 观测面带服务启动时刻 (started_at) 时用服务端的,

@@ -169,6 +169,26 @@ func TestFlowGridDrawnAligned(t *testing.T) {
 	}
 }
 
+// 阶段链的 sem 与事件页同一口径: 写调度单元 供应商(api_key), 该供应商只有一把 key 时
+// 只写供应商名; 模型队列那一段只写模型。
+func TestStageChainSchedLabel(t *testing.T) {
+	m := newTUIModel(writeFixture(t, fixtureConfigJSON))
+	mk := func(up, model string) string {
+		tr := flowTry{Up: up, Model: model, Cur: stageQueue, Segs: []float64{0, 1, 0, 0, 0, 0}}
+		return stripANSI(m.stageChain(flow{Logical: "g"}, tr))
+	}
+	if got, want := mk("u1", "m1"), "sem(p1(k1)) 1s → freq 0s"; got != want { // p1 有两把 key
+		t.Errorf("多 key 供应商的阶段链应为 %q, 得到 %q", want, got)
+	}
+	if got, want := mk("u3", "m1"), "sem(p2) 1s → freq 0s"; got != want { // p2 只有一把 key
+		t.Errorf("单 key 供应商的阶段链应为 %q, 得到 %q", want, got)
+	}
+	tr := flowTry{Up: "u1", Model: "m1", Cur: stageModelWait, Segs: []float64{0, 1, 1, 0, 0, 0}}
+	if got, want := stripANSI(m.stageChain(flow{Logical: "g"}, tr)), "sem(p1(k1)) 1s → freq 1s → queue(m1) 0s"; got != want {
+		t.Errorf("模型队列段应只写模型: %q, 得到 %q", want, got)
+	}
+}
+
 // 链尾只留「为什么卡住」的四个短词; interval (排队必然在等) 与 sent (发送阶段已说明)
 // 不进链尾。
 func TestGateDetailShortWords(t *testing.T) {

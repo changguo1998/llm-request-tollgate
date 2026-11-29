@@ -78,7 +78,7 @@ func TestModelRowsExpandsUsedLogicalCandidates(t *testing.T) {
 	if len(rows) != 3 {
 		t.Fatalf("逻辑名 a 用过应展开全部 3 个候选, 得到 %d 行: %+v", len(rows), rows)
 	}
-	// 组内按配置候选链顺序 (与 settings 页面板同口径): u1/m-used 首选 ->
+	// 组内按配置候选链顺序 (与第 3 页分组树同口径): u1/m-used 首选 ->
 	// u2/m-idle -> u3/m-twin; 不用过的行靠后与它最近用过无关。
 	wantOrder := []string{"u1/m-used", "u2/m-idle", "u3/m-twin"}
 	for i, r := range rows {
@@ -122,7 +122,7 @@ func TestModelTableUnusedRowPlaceholders(t *testing.T) {
 	var unused, used string
 	for _, ln := range lines {
 		switch {
-		case strings.Contains(ln, "u2b/real-2b"):
+		case strings.Contains(ln, "u2/real-2b"):
 			unused = ln // m2 的未用候选 (forced, 没有请求)
 		case strings.Contains(ln, "u1/real-1"):
 			used = ln // m1 的用过行
@@ -418,18 +418,28 @@ func TestPerfTtfbFourValueStats(t *testing.T) {
 	}
 }
 
-// 模型表的 上游/模型 格用观测面给的显示名 (§6 第 4 行), 上游一段仍上专属色;
-// 没有显示名 (只有日志行 / 老对端) 时退回 表键/模型名。
+// 模型表的 上游/模型 格: 配置里查得到候选时按 调度单元标签/模型显示名 画, 供应商与
+// api_key 各上各的专属色, 该 provider 只有一把 key 时省略 (key) (§6 第 4 行);
+// 配置里查不到 (老日志里的上游 / 热加载后消失的候选) 时退回观测面的显示名。
 func TestModelTableRowDisplayName(t *testing.T) {
-	m := newTUIModel("cfg")
-	m.upColors = map[string]string{"u111": "\x1b[36m"}
-	r := &modelRow{up: "u111", model: "deepseek-v4"}
-	if got, want := m.upModelCell(r), "\x1b[36mu111\x1b[0m/deepseek-v4"; got != want {
-		t.Errorf("没有显示名时应退回 表键/模型名 %q, 得到 %q", want, got)
+	cfg := writeFixture(t, fixtureConfigJSON) // g1 = [u1, u2] (p1 两把 key), g2 = [u3] (p2 一把)
+	m := newTUIModel(cfg)
+	m.upColors = map[string]string{"p1": "\x1b[36m", "p2": "\x1b[35m"}
+	m.keyColors = map[string]string{"k1": "\x1b[96m", "k3": "\x1b[94m"}
+	prov, key := m.paintProv("p1"), m.paintKey("k1")
+	r := &modelRow{up: "u1", model: "m1"}
+	if got, want := m.upModelCell(r), prov+"("+key+")/m1"; got != want {
+		t.Errorf("多 key 的供应商应写 供应商(key)/模型 %q, 得到 %q", want, got)
 	}
-	r.display = "provider-1(key-1)/model-name-1"
-	if got, want := m.upModelCell(r), "\x1b[36mprovider-1(key-1)\x1b[0m/model-name-1"; got != want {
-		t.Errorf("有显示名时应用显示名 %q, 得到 %q", want, got)
+	// 单 key 的供应商: 省略 (key), 只写供应商名。
+	r = &modelRow{up: "u3", model: "m1"}
+	if got, want := m.upModelCell(r), m.paintProv("p2")+"/m1"; got != want {
+		t.Errorf("单 key 的供应商应只写供应商名 %q, 得到 %q", want, got)
+	}
+	// 配置里查不到: 退回观测面的显示名 (调度单元段仍尽量上色)。
+	r = &modelRow{up: "gone", model: "x", display: "p1(k1)/x"}
+	if got, want := m.upModelCell(r), prov+"("+key+")/x"; got != want {
+		t.Errorf("查不到候选时应退回观测面的显示名 %q, 得到 %q", want, got)
 	}
 	// 观测面明细里的 display 会带进聚合行。
 	m.pulse.Cands = []candView{{ID: "p1/k1", Models: []candModelLock{

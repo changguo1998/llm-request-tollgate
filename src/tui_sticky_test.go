@@ -49,27 +49,11 @@ func stickyFixture(t *testing.T) string {
 	return cfg
 }
 
-// settings 模型列表的知识: store 在配置同目录 (llm-models.json 缺省不存在时退回
-// FFF_HOME / ~/fff, 会读到真环境), 这里给一份与配置同形的 store。
-func stickyStore(t *testing.T, cfg string) {
-	t.Helper()
-	store := filepath.Join(filepath.Dir(cfg), "llm-models.json")
-	if err := os.WriteFile(store, []byte(`{
-	  "providers": {
-	    "u1": {"baseUrl": "http://u1.invalid/v1", "models": [{"id": "real-1"}]},
-	    "u2": {"baseUrl": "http://u2.invalid/v1", "models": [{"id": "real-2"}, {"id": "real-2b"}]}
-	  }
-	}`), 0o600); err != nil {
-		t.Fatalf("写 store: %v", err)
-	}
-}
-
 // flowFixture 给第 1 页准备两行日志聚合 (m1/u1/real-1 更新, m2/u2/real-2 稍旧) 与
 // 两个调度单元 (u1 身上有一个 quota 锁, 上游表因此铺出一列 quota)。
 func flowFixture(t *testing.T) *tuiModel {
 	t.Helper()
 	cfg := stickyFixture(t)
-	stickyStore(t, cfg)
 	m := newTUIModel(cfg)
 	m.tab = tabActive
 	m.rateWin, m.window = time.Hour, 3*time.Hour

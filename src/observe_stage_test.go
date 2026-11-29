@@ -27,10 +27,10 @@ func TestFlowStageNarrative(t *testing.T) {
 	o.finish(200)
 
 	want := []string{
-		"new(gpt-5) → sem(u1)",
-		"sem(u1) → freq(u1)",
-		"freq(u1) → queue(u1/real-1)",
-		"queue(u1/real-1) → send",
+		"new(gpt-5) → sem(p1)",
+		"sem(p1) → freq",
+		"freq → queue(real-1)",
+		"queue(real-1) → send",
 		"send → recv",
 		"recv → ok(200)",
 	}
@@ -91,11 +91,40 @@ func TestFlowStageRetryNarrative(t *testing.T) {
 	o.stage(stageSem) // 重试同一候选: acquire 重新报 sem
 
 	evs := stageMsgs(a)
-	if got, want := evs[len(evs)-1].Msg, "retry(u1/real-1) → sem(u1)"; got != want {
+	if got, want := evs[len(evs)-1].Msg, "retry(p1/real-1) → sem(p1)"; got != want {
 		t.Errorf("重试文案应为 %q, 得到 %q", want, got)
 	}
 	if got, want := evs[len(evs)-2].Msg, "send → fail(connection)"; got != want {
 		t.Errorf("失败结局应为 %q, 得到 %q", want, got)
+	}
+}
+
+// 同一家供应商有多把 api_key 时 sem 带上 (key): 调度单元是 (provider, key), 单 key 才省略。
+func TestFlowStageMultiKeyNarrative(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1")
+	addTestUp(t, cfg, "u2", "p1", "k2", "m2", "http://127.0.0.1:2", "real-2")
+	a := newTestAppCfg(t, cfg)
+	id := a.flowStart("gpt-5", "", "/v1/chat/completions", true)
+	o := &flowObs{a: a, id: id, logical: "gpt-5", up: "u1", model: "real-1"}
+	o.mark(0)
+	o.stage(stageQueue)
+	o.up, o.model = "u2", "real-2"
+	o.attempt++
+	o.mark(0) // 换到同一家的另一把 key
+
+	evs := stageMsgs(a)
+	want := []string{
+		"new(gpt-5) → sem(p1(k1))",
+		"sem(p1(k1)) → freq",
+		"switch(p1(k2)/real-2) → sem(p1(k2))",
+	}
+	if len(evs) != len(want) {
+		t.Fatalf("应有 %d 条事件, 得到 %d: %+v", len(want), len(evs), evs)
+	}
+	for i, w := range want {
+		if evs[i].Msg != w {
+			t.Errorf("第 %d 条应为 %q, 得到 %q", i+1, w, evs[i].Msg)
+		}
 	}
 }
 

@@ -72,18 +72,21 @@ type tuiModel struct {
 	flowErr   bool
 	lastAct   time.Time // 上次按键的时刻: 无操作超时清反馈 / 隐藏光标用 (见 tui_cursor.go)
 
-	prio     *tuiEditor   // settings 页 (调度参数 + 权重编辑), runTUI 里装载
+	prio     *tuiEditor   // settings 页 (调度参数 + 逻辑分组的组内顺序), runTUI 里装载
 	reloadFn func() error // 同进程模式的热加载回调; 空 = 走 deploy/tollgate.sh hup
 	// prioReloadPending 是信号 goroutine 抛给主循环的位: 热加载成功后置位, 主循环
 	// 在下一拍 drainPrioReload 重建第 3 页编辑器快照 (不在信号 goroutine 里动 TUI 状态)。
 	prioReloadPending atomic.Bool
 
-	// 第 1 页上游表的排序键 (provider 优先级), 按配置的 mtime 失效 (权重在配置文件里)。
-	provRank    map[string][2]int
-	provRankMod time.Time
-
-	// 上游专属色 (每帧按上游表顺序重算), 各页的 上游/模型 单元格共用。
-	upColors map[string]string
+	// 上游专属色 (每帧按第 1 页供应商表的顺序重算), 各页的 上游/模型 单元格共用。
+	// 供应商与 api_key 两套队列分开取色: upColors 是供应商色 (按供应商表键与显示名索引,
+	// 同一家的各行同色), keyColors 是 api_key 色 (同一个 provider 之内的 key 各拿一色)。
+	upColors  map[string]string
+	keyColors map[string]string
+	// upLabels 是候选 (U) 键 -> 三段标签 (供应商 / api_key / 模型显示名), 表 2 与事件文案
+	// 用它; 按配置 mtime 缓存, 与 logicalNames 同一套失效规则。
+	upLabels    map[string]upLabel
+	upLabelsMod time.Time
 
 	// 逻辑名专属色 (配置里的逻辑名 + 组名, 按窗口内请求的衰减权重排序分配, 各页共用;
 	// 与正文里的供应商名靠颜色区分)。logicalNames 按配置 mtime 缓存, 变了才重读。

@@ -147,6 +147,7 @@ type Config struct {
 	// 以下都是加载后算出来的运行时索引, 不参与 JSON 读写。
 	Chains     map[string][]string    `json:"-"` // 逻辑名 -> 候选链 (含自动补组)
 	AutoGroups []string               `json:"-"` // 自动补出的组名 (字典序)
+	KeyCount   map[string]int         `json:"-"` // provider 表键 -> 被多少把 api_key 引用 (界面省略单 key 用)
 	Warnings   []string               `json:"-"` // 加载时的告警 (不阻塞启动)
 	lockGroups map[string][]LockGroup `json:"-"` // 组名 -> 展开后的锁组
 	exempts    []exempt               `json:"-"` // 解析后的低性能豁免名单
@@ -254,6 +255,7 @@ func (c *Config) prepare(lenient bool) error {
 	errs = append(errs, c.checkModels()...)
 	errs = append(errs, c.checkParams()...)
 	errs = append(errs, c.buildChains()...)
+	c.KeyCount = c.countKeys()
 	errs = append(errs, c.expandLocks()...)
 	errs = append(errs, c.parseExempts()...)
 	c.collectWarnings()
@@ -508,6 +510,25 @@ func (c *Config) buildChains() []string {
 	}
 	c.Chains, c.AutoGroups = chains, autos
 	return errs
+}
+
+// countKeys 数每个 provider 被多少把 api_key 引用 (只数 upstreams 表里真用到的组合):
+// 界面据此决定调度单元名要不要带 (key) —— 只有一把 key 的 provider 只写供应商名。
+func (c *Config) countKeys() map[string]int {
+	seen := make(map[[2]string]bool, len(c.Upstreams))
+	out := map[string]int{}
+	for _, u := range c.Upstreams {
+		if u == nil {
+			continue
+		}
+		pair := [2]string{u.Provider, u.Key}
+		if seen[pair] {
+			continue
+		}
+		seen[pair] = true
+		out[u.Provider]++
+	}
+	return out
 }
 
 // autoGroupName 拼自动补组名: provider 显示名 - key 显示名 - model 显示名。
@@ -986,12 +1007,24 @@ func (c *Config) modelName(key string) string {
 	return key
 }
 
-// schedDisplay 是调度单元 (provider, key) 的显示名: provider-1(key-1)。
+// schedDisplay 是调度单元 (provider, key) 的完整显示名: provider-1(key-1)。第 1 页供应商表
+// 用它 —— 那张表一行就是一个调度单元, 省略 key 会让两行同名。其余界面用 schedLabel。
 func (c *Config) schedDisplay(provider, key string) string {
 	return c.providerName(provider) + "(" + c.keyName(key) + ")"
 }
 
-// upstreamDisplay 是候选行的显示名: provider-1(key-1)/model-name-1。
+// schedLabel 是调度单元在界面文案里的写法: 该 provider 有多把 api_key 时写
+// provider-1(key-1), 只有一把就只写 provider-1 (省略没有区分作用的 key)。
+func (c *Config) schedLabel(provider, key string) string {
+	return schedLabelText(c.providerName(provider), c.keyName(key), c.multiKey(provider))
+}
+
+// multiKey 报告该 provider 在 upstreams 表里被多把 api_key 引用过。
+func (c *Config) multiKey(provider string) bool {
+	return c.KeyCount[provider] > 1
+}
+
+// upstreamDisplay 是候选行的完整显示名: provider-1(key-1)/model-name-1。
 func (c *Config) upstreamDisplay(u string) string {
 	up := c.Upstreams[u]
 	if up == nil {

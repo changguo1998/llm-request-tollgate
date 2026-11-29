@@ -180,9 +180,11 @@ func eventReplayFrom(now time.Time) time.Time {
 }
 
 // replayEventOf 从一条日志记录还原一条第 2 页事件: 只挑改变了程序状态的那些 (闸门挡下 /
-// 错误 / 换候选 / 排队); 文案与引擎侧结局事件同一短词表。日志一请求一行, 还原不了整条链,
-// 只写结局形态。没有可还原的结局时 ok = false。
-func replayEventOf(r logRec, ts time.Time) (routeEvent, bool) {
+// 错误 / 换候选 / 排队); 文案与引擎侧结局事件同一短词表, 阶段词的参数也同一口径
+// (sem 写调度单元 供应商(api_key), freq 不带参数, queue 只写模型)。日志一请求一行,
+// 还原不了整条链, 只写结局形态。没有可还原的结局时 ok = false。
+func (m *tuiModel) replayEventOf(r logRec, ts time.Time) (routeEvent, bool) {
+	lab := m.moveLabels(r.Upstream, r.Model)
 	switch {
 	case r.Gate != "":
 		return routeEvent{Ts: ts, Req: r.Req, Kind: "gate", Logical: r.Logical, Upstream: r.Upstream,
@@ -200,17 +202,17 @@ func replayEventOf(r logRec, ts time.Time) (routeEvent, bool) {
 			Model: r.Model, Status: r.Status, Msg: "send" + stageSep + "fail(" + replayFailParam(r) + ")"}, true
 	case r.Fallbacks > 0:
 		return routeEvent{Ts: ts, Req: r.Req, Kind: "fallback", Logical: r.Logical, Upstream: r.Upstream,
-			Model: r.Model, Status: r.Status, Msg: "switch(" + candName(r.Upstream, r.Model) + ")"}, true
+			Model: r.Model, Status: r.Status, Msg: "switch(" + lab.cand + ")"}, true
 	case r.Queued:
 		return routeEvent{Ts: ts, Req: r.Req, Kind: "queue", Logical: r.Logical, Upstream: r.Upstream,
-			Model: r.Model, Status: r.Status, Msg: "sem(" + r.Upstream + ")" + stageSep + "freq(" + r.Upstream + ")"}, true
+			Model: r.Model, Status: r.Status, Msg: "sem(" + lab.sched + ")" + stageSep + "freq"}, true
 	}
 	return routeEvent{}, false
 }
 
 // replayEvent 把一条日志记录还原成事件后并进内存事件环 (256 条上限由 addEvent 负责)。
 func (m *tuiModel) replayEvent(r logRec, ts time.Time) {
-	if e, ok := replayEventOf(r, ts); ok {
+	if e, ok := m.replayEventOf(r, ts); ok {
 		m.addEvent(e)
 	}
 }

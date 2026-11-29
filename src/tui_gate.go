@@ -450,7 +450,7 @@ func (e *tuiEditor) setRelInput(text string) {
 	e.notice(gateCN[gateIdxRel] + " = " + strconv.Itoa(n) + "%")
 }
 
-// marshalConfig 按字典序重排顶层键 (与 store 保存同一格式口径): 2 空格缩进,
+// marshalConfig 按字典序重排顶层键 (与配置文件既有格式同一口径): 2 空格缩进,
 // 值原样保留 (RawMessage, 密钥等不认识的字段不丢)。
 func marshalConfig(top map[string]json.RawMessage) ([]byte, error) {
 	keys := make([]string, 0, len(top))
@@ -545,36 +545,17 @@ func writeConfigAtomic(target string, out []byte) error {
 	return os.Rename(tmp, target)
 }
 
-// saveSettings 一条龙保存: 调度参数写配置文件, 权重有改动时重生成配置
-// (tollgate.json 的 aliases/upstreams 与权重 + 模型列表保持一致, 含停用模型剔除), 最后热加载。
-// 任一环节失败即停, 不把不一致的半套推给运行中的代理。
+// saveSettings 一条龙保存: 调度参数与分组树的组内顺序各写各的 (都在同一份配置文件里),
+// 最后热加载。任一环节失败即停, 不把不一致的半套推给运行中的代理。
 func (m *tuiModel) saveSettings() {
 	e := m.prio
-	if e == nil {
+	if e == nil || !e.usable() {
 		return
 	}
-	weightChanged := e.usable() && e.dirty
+	orderChanged := e.dirty
 	gateChanged := e.gateDirty
-	if !weightChanged && !gateChanged {
+	if !orderChanged && !gateChanged {
 		return // 没有改动, 无事可做
-	}
-	// v1 配置: 只写顶层扁平调度参数 (它们是 v1 的字段); 权重与实体表由生成器写 (§9),
-	// 设置页不往配置文件里写旧形状的 upstreams / aliases, 免得把运行中的配置写成加载不了
-	// 的样子。
-	if e.v1 != nil {
-		if !gateChanged {
-			e.notice("v1 配置: 权重与实体表由生成器写, 设置页只读")
-			return
-		}
-		if err := e.saveGate(); err != nil {
-			e.fail("调度参数保存失败: " + err.Error())
-			return
-		}
-		m.prioHup()
-		if weightChanged {
-			e.notice("v1 配置: 权重与实体表由生成器写, 本次只保存了调度参数")
-		}
-		return
 	}
 	if gateChanged {
 		if err := e.saveGate(); err != nil {
@@ -582,9 +563,10 @@ func (m *tuiModel) saveSettings() {
 			return
 		}
 	}
-	if weightChanged {
-		if err := e.regenerate(); err != nil { // 内部先把权重写回配置再跑生成器
-			return // 失败原因已写进 message
+	if orderChanged {
+		if err := e.saveGroups(); err != nil {
+			e.fail("组内顺序保存失败: " + err.Error())
+			return
 		}
 	}
 	m.prioHup()

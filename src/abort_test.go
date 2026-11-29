@@ -294,13 +294,13 @@ func TestReplayAbortEvent(t *testing.T) {
 	ts := time.Now()
 	r := logRec{Ts: ts.Format(time.RFC3339Nano), Req: 100, Logical: "m1", Upstream: "u1",
 		Model: "r1", Status: 200, Abort: true, AbortR: 3.5, AbortHist: 58}
-	e, ok := replayEventOf(r, ts)
+	e, ok := (&tuiModel{}).replayEventOf(r, ts)
 	if !ok || e.Kind != "abort" || !strings.Contains(e.Msg, "abort(r 3.5 / hist 58") {
 		t.Errorf("应还原带 hist 的 abort 事件: ok=%v e=%+v", ok, e)
 	}
 	r2 := r
 	r2.AbortHist = 0
-	e2, ok2 := replayEventOf(r2, ts)
+	e2, ok2 := (&tuiModel{}).replayEventOf(r2, ts)
 	if !ok2 || strings.Contains(e2.Msg, "hist") {
 		t.Errorf("无历史样本时文案不应带 hist: ok=%v msg=%q", ok2, e2.Msg)
 	}

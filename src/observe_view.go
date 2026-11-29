@@ -88,7 +88,7 @@ func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, no
 		modelName := ""
 		display := c.id
 		if up != nil {
-			modelName, display = up.ModelName, up.Display()
+			modelName, display = up.ModelName, up.Label()
 		}
 		v.ModelQueue += c.queued()
 		// 每个候选只对应一个真实模型: 退避与连续错误合成一行。

@@ -132,9 +132,12 @@ func (a *App) flowStage(id uint64, up, mod string, stage int, gate string, until
 		f.Model = mod
 	}
 	f.Gate, f.gateUntil, f.Attempt = gate, until, attempt
-	text, said := stageMoveText(oldStage, oldUp, oldMod, stage, f.Up, f.Model, f.Logical)
-	logical := f.Logical
+	newUp, newMod, logical := f.Up, f.Model, f.Logical
 	a.flowMu.Unlock()
+	// 标签在放开流锁之后算: 它要读候选表 (另一把锁), 不嵌套。
+	lb, known := a.upLabelOf(newUp)
+	text, said := stageMoveText(oldStage, oldUp, oldMod, stage, newUp, newMod, logical,
+		labelsFrom(lb, known, newUp, newMod))
 	if said {
 		a.evAddReq(id, "stage", logical, "", "", text)
 	}
@@ -182,11 +185,12 @@ func (a *App) flowFail(id uint64, from int, word, param string) {
 }
 
 // stageMoveText 写一条阶段切换事件: 「from(参数) → to(参数)」。
-// 参数 = 该阶段归属的实体 (provider 级写供应商, 候选级写完整候选)。
+// 参数按阶段归属取标签 (lab): sem / freq 属调度单元 (供应商, 多 key 时带 (api_key)),
+// queue 属真实模型, switch / retry 属候选 (调度单元/模型)。
 // 进 sem 有三种来源词: 首次是 new(逻辑名), 换候选是 switch(新候选), 同候选重试是
 // retry(候选); 其余过渡直接写 from → to 两个阶段词。
 // 返回 said=false 表示这次切换不单独成事件 (同阶段同候选的重复上报)。
-func stageMoveText(oldStage int, oldUp, oldMod string, stage int, up, mod, logical string) (string, bool) {
+func stageMoveText(oldStage int, oldUp, oldMod string, stage int, up, mod, logical string, lab moveLabels) (string, bool) {
 	oldC, newC := candName(oldUp, oldMod), candName(up, mod)
 	if stage == oldStage && newC == oldC {
 		return "", false // 同阶段、同候选的重复上报 (acquire 会再报一次 sem) 不单独成事件
@@ -198,26 +202,26 @@ func stageMoveText(oldStage int, oldUp, oldMod string, stage int, up, mod, logic
 	case stageSem:
 		switch {
 		case oldStage == stageParse:
-			return "new(" + logical + ")" + stageSep + "sem(" + up + ")", true
+			return "new(" + logical + ")" + stageSep + "sem(" + lab.sched + ")", true
 		case newC != "" && newC != oldC:
-			return "switch(" + newC + ")" + stageSep + "sem(" + up + ")", true
+			return "switch(" + lab.cand + ")" + stageSep + "sem(" + lab.sched + ")", true
 		}
-		return "retry(" + newC + ")" + stageSep + "sem(" + up + ")", true
+		return "retry(" + lab.cand + ")" + stageSep + "sem(" + lab.sched + ")", true
 	case stageQueue:
 		if oldStage != stageSem {
 			return "", false
 		}
-		return "sem(" + up + ")" + stageSep + "freq(" + up + ")", true
+		return "sem(" + lab.sched + ")" + stageSep + "freq", true
 	case stageModelWait:
 		if oldStage != stageQueue {
 			return "", false
 		}
-		return "freq(" + up + ")" + stageSep + "queue(" + candName(up, mod) + ")", true
+		return "freq" + stageSep + queueWord(lab.model), true
 	case stageSend:
 		if oldStage != stageModelWait {
 			return "", false
 		}
-		return "queue(" + candName(up, mod) + ")" + stageSep + "send", true
+		return queueWord(lab.model) + stageSep + "send", true
 	case stageRecv:
 		if oldStage != stageSend {
 			return "", false
@@ -225,6 +229,15 @@ func stageMoveText(oldStage int, oldUp, oldMod string, stage int, up, mod, logic
 		return "send" + stageSep + "recv", true
 	}
 	return "", false
+}
+
+// queueWord 是模型队列那一段的写法: 只写模型 (调度单元由前面的 sem 说明), 模型名缺失时
+// 只写阶段词。
+func queueWord(model string) string {
+	if model == "" {
+		return "queue"
+	}
+	return "queue(" + model + ")"
 }
 
 // stageTag 是展示阶段的短名 (事件正文与结局事件的 from 段都用它)。

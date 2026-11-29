@@ -109,9 +109,10 @@ func (m *tuiModel) stageTokens(f flow, tr flowTry) []string {
 		toks = append(toks, "new("+f.Logical+")"+dur(stageParse))
 	}
 	if reach(stageSem) {
-		toks = append(toks, "sem("+m.upName(tr.Up)+")"+dur(stageSem))
+		// sem 属调度单元: 写 供应商(api_key), 单 key 的供应商只写供应商名 (与事件页一致)。
+		toks = append(toks, "sem("+m.colorSchedLabel(m.moveLabels(tr.Up, tr.Model).sched)+")"+dur(stageSem))
 	}
-	if reach(stageQueue) { // 频率队列不带参数 (哪个上游由 sem 那一段说明)
+	if reach(stageQueue) { // 频率队列不带参数 (哪个调度单元由 sem 那一段说明)
 		toks = append(toks, "freq"+dur(stageQueue))
 	}
 	if reach(stageModelWait) { // 状态锁只写模型, 不写供应商

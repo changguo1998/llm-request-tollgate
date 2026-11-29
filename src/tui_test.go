@@ -247,37 +247,53 @@ func TestTUIPollLogAcrossArchive(t *testing.T) {
 
 func itoa(n int) string { return itoa64(int64(n)) }
 
-// 每个上游一种专属色: 互不重复, 且不用红 / 黄 / 绿 (状态色)。
+// 供应商与 api_key 各有一套专属色队列: 供应商之间互不重复, 同一家之内的 key 也互不重复,
+// 且都不用红 / 黄 / 绿 (状态色)。
 func TestUpstreamColors(t *testing.T) {
 	m := newTUIModel("cfg")
-	m.pulse.Cands = []candView{{ID: "a"}, {ID: "b"}, {ID: "c"}, {ID: "d"}}
+	m.pulse.Cands = []candView{
+		{ID: "a/k1", Provider: "a", Key: "k1"},
+		{ID: "a/k2", Provider: "a", Key: "k2"},
+		{ID: "b/k1", Provider: "b", Key: "k1"},
+		{ID: "c/k1", Provider: "c", Key: "k1"},
+	}
 	_ = m.draw()
 	seen := map[string]bool{}
-	for _, id := range []string{"a", "b", "c", "d"} {
-		c := m.upColors[id]
+	for _, p := range []string{"a", "b", "c"} {
+		c := m.upColors[p]
 		if c == "" {
-			t.Fatalf("上游 %s 没分到颜色", id)
+			t.Fatalf("供应商 %s 没分到颜色", p)
 		}
 		if c == tuiRed || c == tuiYell || c == tuiGreen {
-			t.Errorf("上游 %s 用了状态色 %q", id, c)
+			t.Errorf("供应商 %s 用了状态色 %q", p, c)
 		}
 		if seen[c] {
-			t.Errorf("上游 %s 的颜色与别人重复", id)
+			t.Errorf("供应商 %s 的颜色与别人重复", p)
 		}
 		seen[c] = true
 	}
+	// 同一家的两把 key 不同色; 每家的第一把 key 都从队首取色 (两家同色是预期的)。
+	if m.keyColors["k1"] == m.keyColors["k2"] {
+		t.Errorf("同一家的两把 key 不该同色: %v", m.keyColors)
+	}
+	for _, k := range []string{"k1", "k2"} {
+		c := m.keyColors[k]
+		if c == "" || c == tuiRed || c == tuiYell || c == tuiGreen {
+			t.Errorf("api_key %s 的颜色不对: %q", k, c)
+		}
+	}
 }
 
-// 上游名在表格里带上它的专属色 (模型部分不上色)。
+// 供应商名在表格里带上它的专属色 (模型部分不上色), api_key 在括号里另取一色。
 func TestUpstreamNameColored(t *testing.T) {
 	openTestPTY(t, 60, 120)
 	m := newTUIModel("cfg")
 	m.tab = tabActive
-	m.pulse.Cands = []candView{{ID: "ustc", SoftCap: 1}}
+	m.pulse.Cands = []candView{{ID: "ustc/k1", Provider: "ustc", Key: "k1", SoftCap: 1}}
 	raw := m.draw()
-	want := m.upColors["ustc"] + "ustc" + tuiReset
+	want := m.upColors["ustc"] + "ustc" + tuiReset + "(" + m.keyColors["k1"] + "k1" + tuiReset + ")"
 	if !strings.Contains(raw, want) {
-		t.Errorf("上游名没带专属色 %q", want)
+		t.Errorf("供应商表首列没带两段专属色 %q", want)
 	}
 }
 

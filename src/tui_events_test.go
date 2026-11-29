@@ -120,20 +120,28 @@ func eqSlice(a, b []string) bool {
 }
 
 // colorEventBody: 失败结局 fail(原因) 红字, 异常过渡词 switch / retry 黄字, 收尾词
-// ok(200) 绿字; 阶段词参数里的供应商上专属色 (模型部分与 new(逻辑名) 不动),
-// 配置里没有的上游名原样保留。
+// ok(200) 绿字; 阶段词参数里的调度单元 (供应商 + api_key) 各取专属色, queue 的模型段与
+// new(逻辑名) 不动, 配置里没有的名字原样保留。
 func TestColorEventBody(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.upColors = map[string]string{"ustc": "\x1b[36m", "ark": "\x1b[35m"}
-	ark := m.upName("ark")
+	m.keyColors = map[string]string{"k1": "\x1b[96m"}
+	ustc, key := m.upName("ustc"), m.upName("ark")
+	sched := m.colorSchedLabel("ustc(k1)")
 	cases := []struct{ in, want string }{
 		{"new(gpt-5) → sem(ustc)", "new(gpt-5) → sem(" + m.upName("ustc") + ")"},
-		{"freq(ustc) → queue(ustc/real-1)",
-			"freq(" + m.upName("ustc") + ") → queue(" + m.upName("ustc") + "/real-1)"},
-		// 换候选: 整词黄字, 参数里的供应商名保持专属色 (reset 之后补回黄色)
+		// 多 api_key 的供应商: 括号里的 key 另取一色
+		{"sem(ustc(k1)) → freq", "sem(" + sched + ") → freq"},
+		// queue 只写模型: 不上色
+		{"freq → queue(real-1)", "freq → queue(real-1)"},
+		{"queue(real-1) → send", "queue(real-1) → send"},
+		// 换候选: 整词黄字, 参数里的调度单元保持专属色 (reset 之后补回黄色)
 		{"switch(ark/real-2) → sem(ark)",
-			tuiYell + "switch(" + ark + tuiYell + "/real-2)" + tuiReset +
-				" → sem(" + ark + ")"},
+			tuiYell + "switch(" + key + tuiYell + "/real-2)" + tuiReset +
+				" → sem(" + key + ")"},
+		// 同一家的另一把 key: 候选写成 供应商(key)/模型
+		{"switch(ustc(k1)/real-2) → sem(ustc(k1))",
+			paintOver(tuiYell, "switch("+sched+"/real-2)") + " → sem(" + sched + ")"},
 		// 同候选重试: 参数里没有专属色时整词黄字
 		{"retry(u1/real-1) → sem(u1)", tuiYell + "retry(u1/real-1)" + tuiReset + " → sem(u1)"},
 		{"send → fail(502)", "send → " + tuiRed + "fail(502)" + tuiReset},             // 失败结局红字
@@ -147,6 +155,7 @@ func TestColorEventBody(t *testing.T) {
 			t.Errorf("colorEventBody(%q) 应为 %q, 得到 %q", c.in, c.want, got)
 		}
 	}
+	_ = ustc
 }
 
 // eventWho: 标识列的请求逻辑名带专属色; 配置里没有的名字不上色。

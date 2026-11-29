@@ -230,7 +230,7 @@ func readKeys(keys chan<- tuiKey) {
 
 // handleKey 处理一个输入字节; 返回 true = 退出。
 //
-// settings 页把编辑键留给自己 (s = 保存并重生成, h = 热加载, m/p/g = 换面板), events 页
+// settings 页把编辑键留给自己 (s = 保存, h = 热加载, g/m = 换面板), events 页
 // 把筛选键留给自己 (f / t / c), 第 1 页把 h/j/k/l 留给行光标 (u / Enter / c 是行操作);
 // 切页统一走 1-3 / 左右方向键 / Tab。
 func (m *tuiModel) handleKey(b byte, pending *[]byte) bool {
@@ -435,7 +435,7 @@ func (m *tuiModel) switchTab(dir int) {
 	m.switchTabTo((m.tab + dir + len(tuiTabs)) % len(tuiTabs))
 }
 
-// switchTabTo 跳到第 i 个页签; 首次进 settings 页才去读 store 与配置 (那都是真文件)。
+// switchTabTo 跳到第 i 个页签; 首次进 settings 页才装载编辑器 (那要读真配置文件)。
 func (m *tuiModel) switchTabTo(i int) {
 	if i < 0 || i >= len(tuiTabs) {
 		return

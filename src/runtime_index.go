@@ -40,6 +40,9 @@ type UpstreamCfg struct {
 	ProviderDisp string
 	KeyDisp      string
 	ModelDisp    string
+	// MultiKey 表示该 provider 有多把 api_key: 调度单元标签带 (key); 只有一把就只写
+	// 供应商名 (key 在这个 provider 里没有区分作用)。
+	MultiKey bool
 
 	// IntervalMs 是该 (provider, key) 的出队节拍: 有 rpm_limit 用 60/rpm_limit 秒,
 	// 否则用顶层 interval_sec。
@@ -51,14 +54,81 @@ func schedKey(provider, key string) string {
 	return provider + "/" + key
 }
 
-// SchedDisplay 是调度单元 (provider, key) 的显示名: provider-1(key-1)。
-func (u *UpstreamCfg) SchedDisplay() string {
-	return u.ProviderDisp + "(" + u.KeyDisp + ")"
+// SchedLabel 是调度单元在文案里的写法 (表 2 / 事件 / 第 3 页): 多 key 写
+// provider-1(key-1), 单 key 只写 provider-1。
+func (u *UpstreamCfg) SchedLabel() string {
+	return schedLabelText(u.ProviderDisp, u.KeyDisp, u.MultiKey)
 }
 
-// Display 是候选行的显示名: provider-1(key-1)/model-name-1。
-func (u *UpstreamCfg) Display() string {
-	return u.SchedDisplay() + "/" + u.ModelDisp
+// Label 是候选在文案里的写法: 调度单元标签 + "/" + 模型显示名。
+func (u *UpstreamCfg) Label() string {
+	return u.SchedLabel() + "/" + u.ModelDisp
+}
+
+// upLabel 是候选 (U) 在界面文案里的三段标签: 供应商 / api_key / 模型显示名。
+// multiKey 决定调度单元标签要不要带 (key)。
+type upLabel struct {
+	prov, key, model string
+	multiKey         bool
+}
+
+// sched 是调度单元的写法。
+func (l upLabel) sched() string { return schedLabelText(l.prov, l.key, l.multiKey) }
+
+// cand 是候选的写法 (调度单元/模型)。
+func (l upLabel) cand() string { return l.sched() + "/" + l.model }
+
+// schedLabelText 拼调度单元标签: multiKey 时写 provider-1(key-1), 否则只写 provider-1。
+func schedLabelText(provDisp, keyDisp string, multiKey bool) string {
+	if multiKey {
+		return provDisp + "(" + keyDisp + ")"
+	}
+	return provDisp
+}
+
+// moveLabels 是一条阶段事件要用的三段标签: sem / freq 属调度单元, queue 属真实模型,
+// switch / retry 属候选。
+type moveLabels struct {
+	sched, cand, model string
+}
+
+// labelsFrom 用候选标签拼出事件文案的三段; 查不到候选 (老日志里的上游、配置热加载后
+// 消失的候选) 时退回 U 键与真实模型名。
+func labelsFrom(lb upLabel, ok bool, up, mod string) moveLabels {
+	if !ok {
+		name := up
+		if name == "" {
+			name = mod
+		}
+		return moveLabels{sched: name, cand: candName(up, mod), model: mod}
+	}
+	return moveLabels{sched: lb.sched(), cand: lb.cand(), model: lb.model}
+}
+
+// labelIndexOf 把配置折成「U 键 -> 三段标签」, 供界面 (TUI 的事件回放与阶段链) 用。
+func labelIndexOf(c *Config) map[string]upLabel {
+	out := make(map[string]upLabel, len(c.Upstreams))
+	for u, up := range c.Upstreams {
+		if up == nil {
+			continue
+		}
+		out[u] = upLabel{
+			prov: c.providerName(up.Provider), key: c.keyName(up.Key),
+			model: c.modelName(up.Model), multiKey: c.multiKey(up.Provider),
+		}
+	}
+	return out
+}
+
+// upLabelOf 查一个候选 (U) 的三段标签 (App 侧: 表 2 / 事件文案)。
+func (a *App) upLabelOf(u string) (upLabel, bool) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	up := a.upstreams[u]
+	if up == nil {
+		return upLabel{}, false
+	}
+	return upLabel{prov: up.ProviderDisp, key: up.KeyDisp, model: up.ModelDisp, multiKey: up.MultiKey}, true
 }
 
 // buildUpstreams 把配置里的 upstreams 表折射成运行时快照; 环境变量在这里读一次
@@ -78,6 +148,7 @@ func (c *Config) buildUpstreams() map[string]*UpstreamCfg {
 			BaseURL: p.BaseURL, Headers: p.Headers, IncludeUsage: p.includeUsage(),
 			ModelName: m.Name, Error: p.Error,
 			ProviderDisp: c.providerName(up.Provider), KeyDisp: c.keyName(up.Key), ModelDisp: c.modelName(up.Model),
+			MultiKey:   c.multiKey(up.Provider),
 			IntervalMs: c.intervalMs(up.Provider, up.Key),
 		}
 		if v, ok := os.LookupEnv(k.Env); ok {

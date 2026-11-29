@@ -1,15 +1,11 @@
-// tui_settings.go: settings 页的编辑器模型与存盘。
+// tui_settings.go: settings 页 (第 3 页) 的编辑器模型与存盘。
 //
-// 版式 = 三列并排 (第 1 列 全局参数 + 供应商, 第 2 / 3 列 模型列表两栏) + 底部信息区
-// (常驻告警 / 瞬时结果 / 临时输入)。候选顺序 = 模型优先级降序 -> provider 优先级降序 ->
-// 上游顺序 -> 模型 id, 与配置生成器 (scripts/gen_tollgate_config.py 的 build_aliases)
-// 同一口径, 所以 s 保存时自动重生成配置, 模型列表里看到的组内行序就是落进配置的顺序。
+// 版式 = 三列并排: 第 1 列 全局调度参数 + 调度单元 (只读); 第 2 / 3 列 逻辑分组树 (组名
+// 一行, 组内候选各占一行缩进, 两栏连续铺排) + 底部信息区 (常驻告警 / 瞬时结果 / 临时输入)。
 //
-// 权重 (priority / alias / billing) 在 config.local.json 的 upstreams /
-// upstreams[].models 上; store (llm-models.json) 只提供模型列表与模型参数。编辑器装载
-// 时把两者合并: 模型以 store 为准, 权重以配置为准 (缺省 0 / 模型 id / 无)。保存把
-// 编辑态的优先级写回配置的 upstreams, 其余字段原样保留 (2 空格缩进、键按字典序、写
-// .tmp 再 rename, 数值走 json.Number 原样过一遍)。
+// 配置的事实来源是 v1 配置文件: 调度参数与调度单元的声明值读它, 组内候选顺序改的也是它
+// (groups 里成员顺序 = 候选链顺序)。v1 没有模型权重 / provider 优先级 / 黑名单字段,
+// 候选链与显示名也全由五张实体表算出来, 所以第 3 页不再读 llm-models.json, 也不再跑生成器。
 
 package main
 
@@ -20,45 +16,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
-	"strings"
 	"time"
 )
-
-const (
-	prioField     = "priority"
-	groupField    = "alias" // 模型条的逻辑名 (旧称 group, 随配置迁移改为 alias)
-	billingField  = "billing"
-	idField       = "id"
-	proxyKind     = "proxy"
-	proxyName     = "tg" // store 里代表本代理自己的 provider
-	legacyGroup   = "group"
-	legacyBilling = "billing_group"
-)
-
-// prioFallbackProviders 是配置里读不到上游顺序时的兜底 (与生成器的缺省 --providers 一致)。
-var prioFallbackProviders = []string{"ustc", "arkcp", "arkap", "group"}
-
-// tuiPrioRow 是模型列表的一行; model / entry 是编辑器合并后的上游条目 (含权重),
-// 改它就是改合并视图, 存盘时同步回配置。
-type tuiPrioRow struct {
-	alias    string
-	provider string
-	model    map[string]any
-	entry    map[string]any
-}
-
-// tuiPrioCand 是候选顺序计算里的一项 (预览栏已移除, 现在只供守成测试与生成器口径比对)。
-type tuiPrioCand struct {
-	provider  string
-	modelID   string
-	modelPrio int
-	provPrio  int
-}
-
-type tuiAlias struct {
-	name  string
-	cands []tuiPrioCand
-}
 
 // tuiPrompt 是 "=" / "/" 的行内输入态。inline 为真时缓冲画在配置项原处
 // (全局参数的数值格), 否则作为一行临时输入画在设置页底部信息区。
@@ -89,48 +48,41 @@ func feedPrompt(p *tuiPrompt, b byte) bool {
 	return false
 }
 
-// tuiEditor 是 settings 页的全部状态: 权重 (priority, 写配置文件) + 调度参数 (gate,
-// 写配置文件) + 只在本进程内存里的瞬时结果、常驻告警与原位输入态。
+// tuiEditor 是 settings 页的全部状态: 调度参数与逻辑分组的组内顺序 (都写配置文件) +
+// 只在本进程内存里的瞬时结果、常驻告警与原位输入态。
 type tuiEditor struct {
-	path   string // store: llm-models.json (模型列表 + 模型参数来源)
-	config string // 代理配置: 权重的存处, 也是重生成的目标
-	root   string // 仓库根 (生成器与 deploy/tollgate.sh 所在)
+	config string // 代理配置: 参数与 groups 的存处, 也是热加载的目标
+	root   string // 仓库根 (deploy/tollgate.sh 所在)
 
-	store     map[string]any            // store 原样 (读模型列表)
-	cfg       map[string]any            // 配置原样 (写回时保留其余字段)
-	merged    map[string]map[string]any // 编辑态: provider -> 合并后的上游条目 (含权重)
-	scrollTop int                       // 模型列表的滚动位置 (显示行)
+	cfg    map[string]any     // 配置原样 (写回时保留其余字段)
+	v1     *Config            // v1 解析快照 (标签 / 组树 / 声明值), 解析失败为 nil
+	units  []tuiUnit          // 调度单元 (provider, key) 的只读声明值 (§6 第 6 行)
+	labels map[string]upLabel // 候选 (U) 键 -> 三段标签 (分组树与成员行用)
 
-	providers []string // 上游顺序 (配置的 upstreams 顺序, 兜底见 prioFallbackProviders)
-	order     []tuiPrioRow
-	prevKey   string // 重建列表前选中的行 (provider + "/" + 模型 id), 用来把光标钉在同一行
+	// 逻辑分组树: groups 是配置里的组 (组名字典序), lines 是当前显示行 (过滤后),
+	// groupSel 是光标在 lines 里的下标 (-1 = 没有光标, 只落在成员行上)。
+	groups    []tuiGroup
+	lines     []groupLine
+	groupSel  int
+	scrollTop int
 
-	dirty    bool
-	asked    bool // q 已经提示过一次未保存
-	focus    int  // 0 = 模型, 1 = provider, 2 = 调度参数 (gate)
-	provSel  int
-	modelSel int
-	vis      int // 模型列表当前能显示的行数 (翻页步长, draw 里刷新)
-	// 组候选行缓存 (只展示组成员, 不参与权重编辑): 按配置 mtime 失效。
-	groupCands    []tuiCand
-	groupCandsMod time.Time
-	filter        string
-	message       string    // 瞬时结果 (操作说明 / 失败提示), 到 msgAt+msgTTL 自动消失
-	msgAt         time.Time // 该条结果出现的时刻 (零值 = 不过期, 兼容直接赋值的老调用方)
-	msgErr        bool      // 瞬时结果是失败 (红字) 而不是说明
-	prompt        *tuiPrompt
-	inlineSel     int // 正在原位输入的全局参数下标 (= 打开时置位, 结束归 -1)
-	err           string
+	vis    int    // 分组面板当前能显示的行数 (翻页步长, draw 里刷新)
+	filter string // 分组面板的文本过滤 (组名 / 供应商 / 模型都算命中)
+
+	dirty     bool
+	asked     bool      // q 已经提示过一次未保存
+	focus     int       // 0 = 逻辑分组, 2 = 全局参数 (调度参数)
+	message   string    // 瞬时结果 (操作说明 / 失败提示), 到 msgAt+msgTTL 自动消失
+	msgAt     time.Time // 该条结果出现的时刻 (零值 = 不过期, 兼容直接赋值的老调用方)
+	msgErr    bool      // 瞬时结果是失败 (红字) 而不是说明
+	prompt    *tuiPrompt
+	inlineSel int // 正在原位输入的全局参数下标 (= 打开时置位, 结束归 -1)
+	err       string
 
 	gate      GateCfg // 配置文件里的调度参数 (显示用 normGate 补齐后的值)
 	gateSel   int
 	gateDirty bool
 	gateErr   string
-
-	// v1 是配置按 v1 格式解析出来的快照 (解析失败为 nil, 供应商面板退回旧 store 视图);
-	// 供应商面板用它列 (provider, key) 调度单元的只读声明值 (§6 第 6 行)。
-	v1    *Config
-	units []tuiUnit
 
 	// 锁恢复探测开关 (配置扁平顶层键, 本项目也用 gate 列表编辑)。
 	probeOn bool
@@ -168,7 +120,7 @@ func (e *tuiEditor) noticeText(now time.Time) (string, bool, bool) {
 func (e *tuiEditor) alerts() []string {
 	var out []string
 	if e.dirty {
-		out = append(out, "[优先级未保存]")
+		out = append(out, "[组内顺序未保存]")
 	}
 	if e.gateDirty {
 		out = append(out, "[调度参数未保存]")
@@ -183,7 +135,7 @@ func (e *tuiEditor) alerts() []string {
 }
 
 // hasBottomPrompt 报告是否有要画在信息区底部的临时输入: 全局参数的 = 走原位输入,
-// 只有模型列表的 / 过滤这类不在配置项上的输入才占这一行。
+// 只有分组面板的 / 过滤这类不在配置项上的输入才占这一行。
 func (e *tuiEditor) hasBottomPrompt() bool {
 	return e.prompt != nil && !e.prompt.inline
 }
@@ -206,29 +158,29 @@ func (e *tuiEditor) infoRows(now time.Time) int {
 	return n
 }
 
-// storePathFor 定位模型列表: 先看配置实文件所在目录 (config.local.json 软链到
-// ~/fff/config/tollgate.json, store 就在旁边), 再退回 FFF_HOME / ~/fff。
+// newTuiEditor 装载设置页: 仓库根 (部署脚本用) + 调度参数 + v1 配置快照与分组树。
 func newTuiEditor(cfgPath string) *tuiEditor {
 	e := &tuiEditor{
-		path:   storePathFor(cfgPath),
-		config: cfgPath,
-		root:   repoRootFor(cfgPath),
+		config:   cfgPath,
+		root:     repoRootFor(cfgPath),
+		groupSel: -1,
 	}
 	e.loadGate()
 	if err := e.load(); err != nil {
-		e.err = "store 读不到: " + err.Error()
+		e.err = "配置读不到: " + err.Error()
 		e.fail(e.err)
 		return e
 	}
-	if e.cfg == nil {
+	if e.v1 == nil {
 		e.fail(e.err)
 		return e
 	}
-	e.notice(e.path + " | " + strconv.Itoa(len(e.providers)) + " 个 provider")
+	e.notice(strconv.Itoa(len(e.groups)) + " 个逻辑分组")
 	return e
 }
 
-func (e *tuiEditor) usable() bool { return e.store != nil && e.cfg != nil }
+// usable 报告配置是否已装载成功 (装载失败时面板只画错误)。
+func (e *tuiEditor) usable() bool { return e.v1 != nil && e.cfg != nil }
 
 // tuiUnit 是设置页供应商面板的一行: 一个调度单元 (provider, key) 与它的声明值
 // (rpm_limit / concurrency); 只读 (§6 第 6 行), 没写的声明值写 "-"。
@@ -236,15 +188,16 @@ type tuiUnit struct {
 	disp, rpm, conc string
 }
 
-// loadV1 按 v1 格式解析配置 (离线模式: 缺环境变量不算错), 供只读面板用; 解析失败
-// (含旧格式配置) 时清空快照, 面板退回旧的 store 视图。
+// loadV1 按 v1 格式解析配置 (离线模式: 缺环境变量不算错), 供只读面板与分组树用;
+// 解析失败 (含非 v1 形状) 时清空快照, 面板只画错误。
 func (e *tuiEditor) loadV1() {
-	e.v1, e.units = nil, nil
+	e.v1, e.units, e.labels = nil, nil, nil
 	cfg, err := loadConfigOpt(e.config, true)
 	if err != nil {
+		e.err = "配置解析失败: " + err.Error()
 		return
 	}
-	e.v1, e.units = cfg, declUnits(cfg)
+	e.v1, e.units, e.labels = cfg, declUnits(cfg), labelIndexOf(cfg)
 }
 
 // declUnits 列出所有调度单元 (provider, key) 的声明值: 单元取自 upstreams 表 (只有被
@@ -269,7 +222,7 @@ func declUnits(c *Config) []tuiUnit {
 	})
 	out := make([]tuiUnit, 0, len(pairs))
 	for _, p := range pairs {
-		unit := tuiUnit{disp: c.providerName(p[0]) + "(" + c.keyName(p[1]) + ")", rpm: "-", conc: "-"}
+		unit := tuiUnit{disp: c.schedLabel(p[0], p[1]), rpm: "-", conc: "-"}
 		if k := c.ApiKeys[p[1]]; k != nil {
 			if k.RpmLimit != nil {
 				unit.rpm = strconv.Itoa(*k.RpmLimit)
@@ -283,8 +236,9 @@ func declUnits(c *Config) []tuiUnit {
 	return out
 }
 
+// load 读配置原文与 v1 快照, 建分组树。读不到原文只记错误 (面板只画错误), 不 panic。
 func (e *tuiEditor) load() error {
-	b, err := os.ReadFile(e.path)
+	b, err := os.ReadFile(e.config)
 	if err != nil {
 		return err
 	}
@@ -294,30 +248,18 @@ func (e *tuiEditor) load() error {
 	if err := dec.Decode(&top); err != nil {
 		return err
 	}
-	e.store = top
+	e.cfg = top
+	e.err = ""
 	e.loadV1()
-	cb, err := os.ReadFile(e.config)
-	if err != nil {
-		e.err = "配置读不到: " + err.Error()
-		return nil // 列表照看, 但不可编辑/保存
+	if e.v1 == nil {
+		return nil // 解析失败的原因已写进 e.err
 	}
-	cdec := json.NewDecoder(bytes.NewReader(cb))
-	cdec.UseNumber()
-	var ctop map[string]any
-	if err := cdec.Decode(&ctop); err != nil {
-		e.err = "配置解析失败: " + err.Error()
-		return nil
-	}
-	e.cfg = ctop
-	e.providers = e.providerOrder()
-	e.buildMerged()
-	e.sortProviders()
-	e.rebuild()
+	e.loadGroups()
 	return nil
 }
 
-// reloadFromDisk 在热重载 (settings 页 h / SIGHUP) 后重建编辑器快照: 重读 store 与
-// 配置 (模型 / provider 列表与 gate 参数), 让第 3 页跟上服务进程已应用的新路由配置。
+// reloadFromDisk 在热重载 (settings 页 h / SIGHUP) 后重建编辑器快照: 重读调度参数与
+// 配置 (分组树与声明值), 让第 3 页跟上服务进程已应用的新配置。
 // 有未保存改动或正在行内输入时不重建, 不覆盖用户手上的编辑。
 // 返回要拼进信息行的状态串; 空 = 正在输入, 无需提示。
 func (e *tuiEditor) reloadFromDisk() string {
@@ -334,187 +276,94 @@ func (e *tuiEditor) reloadFromDisk() string {
 	if e.err != "" {
 		return "列表刷新失败: " + e.err
 	}
-	e.err = "" // 上一轮装载失败的残留错误要清掉, 否则成功后还报旧错
-	return "列表已刷新 (" + strconv.Itoa(len(e.providers)) + " 个 provider)"
+	return "列表已刷新 (" + strconv.Itoa(len(e.groups)) + " 个逻辑分组)"
 }
 
-// cfgUpByID 是配置 upstreams 按 id 的索引, 给合并与同步用。
-func (e *tuiEditor) cfgUpByID() map[string]map[string]any {
-	out := map[string]map[string]any{}
-	list, _ := e.cfg["upstreams"].([]any)
-	for _, raw := range list {
-		if up, ok := raw.(map[string]any); ok {
-			if id, ok := up["id"].(string); ok && id != "" {
-				out[id] = up
-			}
+// rawGroups 是配置里 groups 的原始形状 (组名 -> 成员 U 键列表), 改动顺序时直接改它,
+// 保存时原样写回; 键缺失或形状不对返回空表。
+func (e *tuiEditor) rawGroups() map[string][]any {
+	out := map[string][]any{}
+	raw, ok := e.cfg["groups"].(map[string]any)
+	if !ok {
+		return out
+	}
+	for name, v := range raw {
+		list, ok := v.([]any)
+		if !ok {
+			continue
 		}
+		out[name] = list
 	}
 	return out
 }
 
-// groupInfo 是配置里一个组 (别名的别名) 的只读展示条目: 组名 + 成员逻辑名 (按配置顺序)。
-type groupInfo struct {
-	name    string
-	members []string
-}
-
-// groups 读配置的 groups 键 (组名 -> 成员逻辑名列表), 按组名字典序返回;
-// 键缺失或类型不对返回 ok=false。组成员在 loadConfigOpt 已校验为已注册逻辑名,
-// TUI 只展示, 不重新校验。
-func (e *tuiEditor) groups() ([]groupInfo, bool) {
-	raw, ok := e.cfg["groups"].(map[string]any)
-	if !ok || len(raw) == 0 {
-		return nil, false
-	}
-	names := make([]string, 0, len(raw))
-	for name := range raw {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	out := make([]groupInfo, 0, len(names))
-	for _, name := range names {
-		members := []string{}
-		if list, ok := raw[name].([]any); ok {
-			for _, m := range list {
-				if s, ok := m.(string); ok && s != "" {
-					members = append(members, s)
-				}
+// saveGroups 把分组树里的组内顺序写回配置的 groups (顶层键其余内容原样保留);
+// 只改成员顺序, 不改组名与成员集合。config.local.json 通常是软链: 写到软链的真实目标,
+// 别把软链本身换成普通文件。
+func (e *tuiEditor) saveGroups() error {
+	raw := e.rawGroups()
+	groups := make(map[string][]string, len(raw))
+	for name, list := range raw {
+		members := make([]string, 0, len(list))
+		for _, m := range list {
+			if s, ok := m.(string); ok {
+				members = append(members, s)
 			}
 		}
-		out = append(out, groupInfo{name: name, members: members})
+		groups[name] = members
 	}
-	return out, true
-}
-
-// buildMerged 合并 store 模型列表与配置权重: 每个上游一条合并条目, 模型以 store 为准,
-// priority / alias / billing 从配置同名模型继承, 缺省 0 / 模型 id / 无。
-func (e *tuiEditor) buildMerged() {
-	e.merged = map[string]map[string]any{}
-	cfg := e.cfgUpByID()
-	storeProvs, _ := e.store["providers"].(map[string]any)
-	for _, name := range e.providers {
-		entry := map[string]any{}
-		if up := cfg[name]; up != nil {
-			for k, v := range up {
-				entry[k] = v
-			}
+	// 用编辑态的组内顺序覆盖 (自动补组不在 groups 里, 跳过多余的键)。
+	for _, g := range e.groups {
+		if _, ok := groups[g.name]; !ok {
+			continue
 		}
-		entry["id"] = name
-		storeEntry, _ := storeProvs[name].(map[string]any)
-		models := make([]any, 0, len(modelsOf(storeEntry)))
-		for _, m := range modelsOf(storeEntry) {
-			id := modelID(m)
-			if id == "" {
-				continue
-			}
-			models = append(models, mergedModel(cfg[name], id))
-		}
-		entry["models"] = models
-		e.merged[name] = entry
+		groups[g.name] = append([]string(nil), g.members...)
 	}
-}
-
-// mergedModel 是某上游单模型的编辑条目: 继承配置同名模型的权重, 缺省 0 / id / 无。
-// 旧字段 group / billing_group 在新字段缺省时回落采用, 随后清掉旧键, 存盘只写
-// alias / billing (与生成器同一套规范字段)。
-func mergedModel(up map[string]any, id string) map[string]any {
-	entry := map[string]any{"id": id}
-	if up != nil {
-		if list, ok := up["models"].([]any); ok {
-			for _, raw := range list {
-				if m, ok := raw.(map[string]any); ok && modelID(m) == id {
-					for k, v := range m {
-						entry[k] = v
-					}
-					break
-				}
-			}
-		}
-	}
-	if g, ok := entry[groupField].(string); !ok || strings.TrimSpace(g) == "" {
-		if legacy, ok := entry[legacyGroup].(string); ok && strings.TrimSpace(legacy) != "" {
-			entry[groupField] = strings.TrimSpace(legacy)
-		} else {
-			entry[groupField] = id
-		}
-	}
-	if b, ok := entry[billingField].(string); !ok || strings.TrimSpace(b) == "" {
-		if legacy, ok := entry[legacyBilling].(string); ok && strings.TrimSpace(legacy) != "" {
-			entry[billingField] = strings.TrimSpace(legacy)
-		}
-	}
-	delete(entry, legacyGroup)
-	delete(entry, legacyBilling)
-	if _, ok := entry[prioField]; !ok {
-		entry[prioField] = int64(0)
-	}
-	return entry
-}
-
-// provEntry 取某 provider 的合并编辑条目 (含权重); 不在合并视图里返回 nil。
-func (e *tuiEditor) provEntry(name string) map[string]any {
-	return e.merged[name]
-}
-
-// sortProviders 按 provider 优先级降序排 (同优先级保持配置顺序), 选中项跟着名字走。
-func (e *tuiEditor) sortProviders() {
-	keep := ""
-	if e.provSel >= 0 && e.provSel < len(e.providers) {
-		keep = e.providers[e.provSel]
-	}
-	sort.SliceStable(e.providers, func(i, j int) bool {
-		return prioOf(e.provEntry(e.providers[i])) > prioOf(e.provEntry(e.providers[j]))
-	})
-	for i, name := range e.providers {
-		if keep != "" && name == keep {
-			e.provSel = i
-			return
-		}
-	}
-}
-
-// syncWeights 把编辑态 (e.merged) 的 upstreams 写回 e.cfg: 每个合并条目原样进数组,
-// 顺序 = 当前 provider 顺序 (按优先级排序, 与生成器写上游的顺序一致)。
-func (e *tuiEditor) syncWeights() {
-	ups := make([]any, 0, len(e.providers))
-	for _, name := range e.providers {
-		if entry, ok := e.merged[name]; ok {
-			ups = append(ups, entry)
-		}
-	}
-	e.cfg["upstreams"] = ups
-}
-
-// save 原子写回配置 (先写 .tmp 再 rename); 2 空格缩进, 键字典序 (map 编码的默认行为)。
-// 先把编辑态权重同步进 e.cfg, 再以磁盘上的最新配置为底 (避免盖掉刚由 saveGate 写的
-// 调度参数), 其余字段原样保留; 组内顺序也可能在模型面板里调过, groups 一并带上。
-// config.local.json 通常是软链: 写到软链的真实目标, 别把软链本身换成普通文件。
-func (e *tuiEditor) save() error {
 	target := e.config
 	if real, err := filepath.EvalSymlinks(e.config); err == nil {
 		target = real
 	}
-	e.syncWeights()
-	top := e.cfg
-	if b, err := os.ReadFile(target); err == nil {
-		dec := json.NewDecoder(bytes.NewReader(b))
-		dec.UseNumber()
-		var fresh map[string]any
-		if dec.Decode(&fresh) == nil {
-			fresh["upstreams"] = top["upstreams"]
-			if g, ok := top["groups"]; ok {
-				fresh["groups"] = g
-			}
-			top = fresh
-		}
-	}
-	b, err := json.MarshalIndent(top, "", "  ")
+	b, err := os.ReadFile(target)
 	if err != nil {
 		return err
 	}
-	tmp := target + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o600); err != nil {
+	top := map[string]json.RawMessage{}
+	if err := json.Unmarshal(b, &top); err != nil {
 		return err
 	}
-	return os.Rename(tmp, target)
+	if w, err := json.Marshal(groups); err == nil {
+		top["groups"] = w
+	}
+	out, err := marshalConfig(top)
+	if err != nil {
+		return err
+	}
+	if err := writeConfigAtomic(target, out); err != nil {
+		return err
+	}
+	e.dirty = false
+	return nil
+}
+
+// groupNames 是配置里全部逻辑组的名字 (字典序; 含自动补出的组)。
+func (e *tuiEditor) groupNames() []string {
+	if e.v1 == nil {
+		return nil
+	}
+	names := make([]string, 0, len(e.v1.Chains))
+	for name := range e.v1.Chains {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// isExplicitGroup 报告组名是否写在配置的 groups 里 (自动补出的组不写配置, 也不能调序)。
+func (e *tuiEditor) isExplicitGroup(name string) bool {
+	raw, ok := e.cfg["groups"].(map[string]any)
+	if !ok {
+		return false
+	}
+	_, ok = raw[name]
+	return ok
 }

@@ -9,22 +9,25 @@ import (
 	"testing"
 )
 
-// 上游表首列是显示名 provider-1(key-1) (§6 第 1 行), 老对端没给 display 时退回表键。
+// 供应商表首列是显示名 provider-1(key-1) (§6 第 1 行): 供应商与 api_key 各上各的专属色;
+// 没有显示名时退回表键。
 func TestUpstreamRowDisplayName(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.cols = 120
-	cand := candView{ID: "p1/k1", Provider: "p1", Key: "k1", SoftCap: 2}
+	cand := candView{ID: "p1/k1", Provider: "p1", Key: "k1", ProviderDisp: "provider-1", KeyDisp: "key-1", SoftCap: 2}
 	m.pulse.Cands = []candView{cand}
 	_ = m.draw() // 画一帧才有专属色
 
-	cand.Display = "provider-1(key-1)"
 	row := m.upstreamRow(cand, nil)
-	if want := m.upColors[cand.ID] + "provider-1(key-1)" + tuiReset; row[0] != want {
+	want := m.upColors["p1"] + "provider-1" + tuiReset + "(" + m.keyColors["k1"] + "key-1" + tuiReset + ")"
+	if row[0] != want {
 		t.Errorf("首列应为显示名 %q, 得到 %q", want, row[0])
 	}
-	cand.Display = ""
-	if got, want := m.upstreamRow(cand, nil)[0], m.upColors[cand.ID]+"p1/k1"+tuiReset; got != want {
-		t.Errorf("没有显示名时应退回表键 %q, 得到 %q", want, got)
+	plain := candView{ID: "p1/k1", Provider: "p1", Key: "k1", SoftCap: 2}
+	got := m.upstreamRow(plain, nil)[0]
+	wantPlain := m.upColors["p1"] + "p1" + tuiReset + "(" + m.keyColors["k1"] + "k1" + tuiReset + ")"
+	if got != wantPlain {
+		t.Errorf("没有显示名时应退回表键 %q, 得到 %q", wantPlain, got)
 	}
 }
 

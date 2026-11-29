@@ -1,4 +1,4 @@
-// tui_priokey.go: 优先级编辑器按键、存盘与重生成。
+// tui_priokey.go: 设置页按键、显示页存盘与热加载。
 
 package main
 
@@ -12,45 +12,6 @@ import (
 	"strings"
 	"time"
 )
-
-func (e *tuiEditor) saveWeights() {
-	if !e.usable() {
-		return
-	}
-	if err := e.save(); err != nil {
-		e.fail("保存失败: " + err.Error())
-		return
-	}
-	e.dirty = false
-	e.notice("已保存 " + e.config)
-}
-
-// regenerate 先把权重写回配置, 再跑生成器 (生成器读 store 的模型列表 + 配置里的权重, 不先存就白跑); 失败返回 error, 原因也写进瞬时结果 (e.fail, 红字)。
-func (e *tuiEditor) regenerate() error {
-	if !e.usable() {
-		e.fail("store 或配置读不到, 无法生成配置")
-		return fmt.Errorf("editor unavailable")
-	}
-	e.saveWeights()
-	if e.dirty {
-		return fmt.Errorf("权重存盘失败, 配置未重新生成")
-	}
-	args := []string{
-		filepath.Join(e.root, "scripts", "gen_tollgate_config.py"),
-		"--fff-dir", filepath.Dir(e.path),
-		"--out", e.config,
-		"--providers", strings.Join(e.providers, ","),
-	}
-	cmd := exec.Command("python3", args...)
-	cmd.Dir = e.root
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		e.fail("生成失败: " + lastLine(string(out), err.Error()))
-		return err
-	}
-	e.notice("已重新生成配置 " + e.config)
-	return nil
-}
 
 // lastLine 取输出的最后一行 (报错时最有信息量的那行), 空则用兜底文案。
 func lastLine(out, fallback string) string {
@@ -115,14 +76,11 @@ func (e *tuiEditor) key(b byte) (quit bool, handled bool) {
 			return false, true
 		}
 		return true, true
-	case 'm':
-		e.focus = 0 // m = 切到模型 (改模型优先级)
-		return false, true
-	case 'p':
-		e.focus = 1 // p = 切到 provider (改 provider 优先级)
-		return false, true
 	case 'g':
-		e.focus = 2 // g = 切到调度参数 (gate)
+		e.focus = 2 // g = 切到全局参数 (gate)
+		return false, true
+	case 'm':
+		e.focus = 0 // m = 切到逻辑分组 (面板里是各组的模型候选)
 		return false, true
 	}
 	if e.focus == 2 {
@@ -164,8 +122,8 @@ func (e *tuiEditor) gateKey(b byte) bool {
 	return true
 }
 
-// panelKey 是模型 / provider 面板的导航与编辑键 (/ 过滤; 权重只用 +/- 调整,
-// 不支持直接输入数值)。
+// panelKey 是逻辑分组面板的导航与编辑键: j / k 走成员行 (组名标题行不停留), + / - 在
+// 组内上下移成员 (组内顺序就是候选链顺序), / 过滤, c 清过滤。
 func (e *tuiEditor) panelKey(b byte) bool {
 	switch b {
 	case 'j':
@@ -181,13 +139,20 @@ func (e *tuiEditor) panelKey(b byte) bool {
 	case '-':
 		e.adjust(-1)
 	case '=':
-		e.notice("优先级用 +/- 调整, 本面板不支持直接输入")
+		e.notice("组内顺序用 +/- 调整, 本面板不支持直接输入")
 	case '/':
-		e.prompt = &tuiPrompt{label: "过滤 (空 = 清除):", commit: func(v string) {
+		e.prompt = &tuiPrompt{label: "过滤 (组名/供应商/模型, 空 = 清除):", commit: func(v string) {
 			e.filter = v
-			e.modelSel, e.scrollTop, e.prevKey = 0, 0, ""
-			e.rebuild()
+			e.rebuildLines()
+			e.selectMember("")
+			e.scrollTop = 0
 		}}
+	case 'c':
+		e.filter = ""
+		e.rebuildLines()
+		e.selectMember("")
+		e.scrollTop = 0
+		e.notice("过滤已清除")
 	default:
 		return false
 	}
@@ -204,30 +169,37 @@ func (e *tuiEditor) promptKey(b byte) bool {
 	return false
 }
 
+// adjust 用 +/- 改当前面板的值: 全局参数面板调数值, 逻辑分组面板调组内顺序。
+func (e *tuiEditor) adjust(delta int) {
+	if e.focus == 2 {
+		e.adjustGate(delta)
+		return
+	}
+	if !e.usable() {
+		return
+	}
+	e.moveMember(delta)
+}
+
+// moveFocus 在当前面板里上下移动 d 行。
 func (e *tuiEditor) moveFocus(d int) {
 	if e.focus == 2 {
 		e.gateSel = clampInt(e.gateSel+d, 0, len(gateLabels)-1)
 		return
 	}
-	if e.focus == 1 {
-		e.provSel = clampInt(e.provSel+d, 0, max(0, len(e.providers)-1))
-		return
-	}
-	e.modelSel = clampInt(e.modelSel+d, 0, max(0, len(e.cands())-1))
+	e.moveGroupSel(d)
 }
 
+// jump 把光标移到面板末尾 (G) / 面板内的第 to 项 (翻页)。
 func (e *tuiEditor) jump(to int) {
 	if e.focus == 2 {
 		e.gateSel = clampInt(to, 0, len(gateLabels)-1)
 		return
 	}
-	if e.focus == 1 {
-		e.provSel = clampInt(to, 0, max(0, len(e.providers)-1))
-		return
-	}
-	e.modelSel = clampInt(to, 0, max(0, len(e.cands())-1))
+	e.jumpGroupSel(to)
 }
 
+// visibleRows 是分组面板当前能显示的行数 (翻页步长)。
 func (e *tuiEditor) visibleRows() int {
 	if e.vis > 0 {
 		return e.vis

@@ -4,52 +4,16 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-// sortedCands 是上游表的顺序: provider 优先级降序, 同优先级保持配置顺序
-// (与 settings 页的 provider 面板同口径)。排序键按 store / 配置的 mtime 缓存, 不每帧
-// 读文件; store 读不到时保持观测面原序。
+// sortedCands 是供应商表的顺序: 观测面按调度单元键 (provider, key) 排好的顺序, 直接沿用
+// (v1 没有 provider 优先级字段, 表的行序就是调度单元键序)。返回副本, 免得画的时候被改动。
 func (m *tuiModel) sortedCands() []candView {
-	cands := append([]candView(nil), m.pulse.Cands...)
-	rank := m.provRanks()
-	if len(rank) == 0 {
-		return cands
-	}
-	sort.SliceStable(cands, func(i, j int) bool {
-		ri, iok := rank[cands[i].ID]
-		rj, jok := rank[cands[j].ID]
-		if iok != jok {
-			return iok // 配置里有的排前面
-		}
-		if ri[0] != rj[0] {
-			return ri[0] > rj[0]
-		}
-		return ri[1] < rj[1]
-	})
-	return cands
-}
-
-// provRanks 缓存排序键: 只有配置的文件时间变了才重读 (权重在配置文件里), 读不到就缓存空表,
-// 免得每帧反复解析。
-func (m *tuiModel) provRanks() map[string][2]int {
-	cm, cerr := os.Stat(m.cfgPath)
-	if cerr != nil {
-		return nil
-	}
-	key := cm.ModTime()
-	if m.provRank == nil || key != m.provRankMod {
-		rank := provRank(m.cfgPath)
-		if rank == nil {
-			rank = map[string][2]int{}
-		}
-		m.provRank, m.provRankMod = rank, key
-	}
-	return m.provRank
+	return append([]candView(nil), m.pulse.Cands...)
 }
 
 // upstreamLockKinds 收集上游表要铺开的锁列: 取各行锁着的锁种并集, 按锁种固定顺序排,
@@ -175,18 +139,24 @@ func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
 	return row
 }
 
-// schedName 是上游表首列的调度单元名: 显示名 provider-1(key-1) (§6 第 1 行), 并上该行
-// 的专属色 (颜色按表键 ID 分配, 与其它页的 上游/模型 格同色)。老对端没给 display 时
-// 退回表键, 免得首列空着。
+// schedName 是上游表首列的调度单元名: 显示名 provider-1(key-1) (§6 第 1 行), 两段各上
+// 各的专属色 —— 供应商色按供应商分配, 同一家的两个调度单元同色, 靠没省略的 api_key 区分。
+// 老对端没给显示名时退回表键, 免得首列空着。
 func (m *tuiModel) schedName(cand candView) string {
-	name := cand.Display
-	if name == "" {
-		name = cand.ID
+	prov, key := cand.ProviderDisp, cand.KeyDisp
+	if prov == "" {
+		prov = cand.Provider
 	}
-	if c := m.upColors[cand.ID]; c != "" {
-		return c + name + tuiReset
+	if key == "" {
+		key = cand.Key
 	}
-	return name
+	switch {
+	case prov == "" && key == "":
+		return cand.ID
+	case key == "":
+		return paint(m.upColors, prov)
+	}
+	return m.schedCell(prov, key)
 }
 
 // upstreamCols 是上游表的列: 前 4 列固定 (上游名 / 并发 / 排队 / 错误), 后面每个在锁的
@@ -287,18 +257,18 @@ func (m *tuiModel) modelRouteLines(rows []*modelRow) []modelLine {
 	return lines
 }
 
-// upModelCell 画模型表的 上游/模型 格 (§6 第 4 行): 观测面给了显示名
-// (provider-1(key-1)/model-name-1) 就用它, 上游一段仍上它的专属色; 只有日志行 (没有
-// 观测面状态) 时退回 表键/模型名。
+// upModelCell 画模型表的 上游/模型 格 (§6 第 4 行): 供应商与模型显示名分段上色, 该 provider
+// 只有一把 api_key 时省略 (key) —— 那一行的调度单元就是供应商本身。配置里查不到这条候选
+// (老日志里的上游、热加载后消失的候选) 时退回观测面的显示名 / 表键。
 func (m *tuiModel) upModelCell(r *modelRow) string {
+	if lb, ok := m.upLabelOf(r.up); ok {
+		return m.schedLabel(lb.prov, lb.key, lb.multiKey) + "/" + lb.model
+	}
 	head, tail, ok := strings.Cut(r.display, "/")
 	if !ok {
 		return m.upModel(r.up, r.model)
 	}
-	if c := m.upColors[r.up]; c != "" {
-		return c + head + tuiReset + "/" + tail
-	}
-	return head + "/" + tail
+	return m.colorSchedLabel(head) + "/" + tail
 }
 
 // modelGroupHeader 是模型表的分组标题: 逻辑名 (专属色) + 有粘性偏好时的剩余倒计时
@@ -668,7 +638,7 @@ func (m *tuiModel) sweepRoutes() {
 // 逻辑名维度, 按 上游/模型 补到引用它的每组 — 引用关系先查配置 aliases: 只要某逻辑名
 // 的候选链包含该 (上游/模型), 就归到那个组 (即使窗口内没日志); 配置里也找不到的才落
 // 空逻辑名组 (排最末); 全 0 / - 且没被用过逻辑名点名的行不进表。组内行按配置候选链
-// 的优先级排序 (与 settings 页面板同口径), 组间仍按最近请求时间。
+// 的优先级排序 (与第 3 页分组树的组内顺序同口径), 组间仍按最近请求时间。
 func (m *tuiModel) modelRows() []*modelRow {
 	by := modelRowIndex{}
 	m.mergeRouteRows(by)
@@ -753,7 +723,7 @@ func (m *tuiModel) mergeRouteRows(by modelRowIndex) {
 
 // aliasIndex 是一次配置读取得到的候选索引: owners 是 (上游, 真实模型) -> 引用它的
 // 逻辑名们 (mergeCandRows / forceUsedCandidates 用), rank 是 逻辑名 -> (上游, 模型)
-// 在候选链里的下标 (0 = 最高优先级, 与 settings 页面板 / 运行时候选链同口径;
+// 在候选链里的下标 (0 = 最高优先级, 与第 3 页分组树 / 运行时候选链同口径;
 // sortModelRows 用)。
 type aliasIndex struct {
 	owners map[string][]string
@@ -821,7 +791,7 @@ func applyCandState(r *modelRow, md candModelLock) {
 }
 
 // sortModelRows 组间: 有逻辑名的按组内最近请求时间降序 (常用的在前), 空逻辑名 (只观测面)
-// 垫底; 组内: 按配置候选链的优先级排 (rank 里的下标, 0 = 首选, 与 settings 页面板
+// 垫底; 组内: 按配置候选链的优先级排 (rank 里的下标, 0 = 首选, 与第 3 页分组树
 // 同口径) — 没进过候选链的行 (配置读不到 / 候选集热加载变过) 排在被点名行之后,
 // 再按最近时间 / 请求数 / 上游 / 模型兜底。
 func sortModelRows(out []*modelRow, rank map[string]map[[2]string]int) {

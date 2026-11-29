@@ -31,7 +31,7 @@
 //
 // 代码按职责分文件: main/config 入口与配置, errclass 报错分类, gate* 调度与锁,
 // serve* 转发主链路, observe* 观测面, log/usage 日志与用量, rate 吞吐口径,
-// summary 汇总命令, tui* 状态台, tui_gate/tui_store/tui_settings*/tui_prio* 参数编辑器。
+// summary 汇总命令, tui* 状态台, tui_gate/tui_store/tui_settings*/tui_groups* 参数编辑器。
 package main
 
 import (

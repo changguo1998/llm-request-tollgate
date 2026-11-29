@@ -261,7 +261,7 @@ func (m *tuiModel) scanEventFile(path string) {
 		if err != nil || !f.inRange(ts) {
 			return
 		}
-		e, ok := replayEventOf(r, ts)
+		e, ok := m.replayEventOf(r, ts)
 		if !ok {
 			return
 		}

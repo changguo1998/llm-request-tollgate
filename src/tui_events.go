@@ -261,7 +261,7 @@ func stageInfo(tok string) int {
 
 // eventWho 是标识格: 请求写 编号/逻辑名, 模型写 供应商/模型, 供应商写 供应商;
 // 锁 / 探测 / 启动这类不挂请求的事件没有编号, 也不再显示逻辑名。
-// 逻辑名与供应商名各自带专属色 (供应商部分由 upModel 负责)。
+// 逻辑名与供应商名各自带专属色 (供应商部分由 schedLabel 负责)。
 func (m *tuiModel) eventWho(e routeEvent) string {
 	switch {
 	case e.Req > 0:
@@ -272,36 +272,27 @@ func (m *tuiModel) eventWho(e routeEvent) string {
 	case e.Logical != "":
 		return "-/" + m.logicalName(e.Logical) // 日志回放的事件: 没有请求编号
 	case e.Upstream != "" || e.Model != "":
-		return m.upModel(e.Upstream, e.Model)
+		return m.candLabel(e.Upstream, e.Model)
 	}
 	return "-"
 }
 
-// upName 给上游名上它的专属色; 空串原样返回。
+// candLabel 是候选在标识列里的写法 (锁 / 探测这类不挂请求的事件): 配置里有这条候选时
+// 按调度单元标签 + 模型显示名, 查不到时退回 U 键 / 真实模型名。
+func (m *tuiModel) candLabel(up, model string) string {
+	if lb, ok := m.upLabelOf(up); ok {
+		return m.schedLabel(lb.prov, lb.key, lb.multiKey) + "/" + lb.model
+	}
+	return m.upModel(up, model)
+}
+
+// upName 给供应商名上它的专属色; 空串原样返回。
 func (m *tuiModel) upName(up string) string {
-	if up == "" {
-		return ""
-	}
-	if c := m.upColors[up]; c != "" {
-		return c + up + tuiReset
-	}
-	return up
+	return paint(m.upColors, up)
 }
 
-// upNameAttr 给上游名上第 1 页同款专属色, 并保留行尾反显: 名字串里的 reset 会把
-// 选中行的反显也清掉, 上完色再补回 attr, 后面的 priority= 还能继续反显。
-func (m *tuiModel) upNameAttr(up, attr string) string {
-	if up == "" {
-		return ""
-	}
-	if c := m.upColors[up]; c != "" {
-		return c + up + tuiReset + attr
-	}
-	return up + attr
-}
-
-// upModel 把上游与真实模型拼成一格 (`上游/模型`, 与活跃连接表和路由表同一写法);
-// 上游部分用专属色, 有一边为空时不留那个斜杠。
+// upModel 把上游与真实模型拼成一格 (`上游/模型`), 上游部分用专属色; 有一边为空时不留
+// 那个斜杠。只在配置里查不到候选 (老日志 / 已删候选) 时作为兜底写法。
 func (m *tuiModel) upModel(up, model string) string {
 	switch {
 	case up == "":
@@ -310,6 +301,59 @@ func (m *tuiModel) upModel(up, model string) string {
 		return m.upName(up)
 	}
 	return m.upName(up) + "/" + model
+}
+
+// colorize 把一段名字的专属色登记进色表: 表键与显示名各登一次 (不同才登), 表格按表键查,
+// 事件文案只有拼好的显示名。
+func colorize(colors map[string]string, key, disp, color string) {
+	if key != "" {
+		colors[key] = color
+	}
+	if disp != "" && disp != key {
+		colors[disp] = color
+	}
+}
+
+// paint 给一段名字上它在色表里的专属色; 没分到色时原样返回。
+func paint(colors map[string]string, name string) string {
+	if name == "" {
+		return ""
+	}
+	if c := colors[name]; c != "" {
+		return c + name + tuiReset
+	}
+	return name
+}
+
+// paintProv / paintKey 给供应商名与 api_key 名上各自队列的专属色 (两套色队列分开取色)。
+func (m *tuiModel) paintProv(name string) string { return paint(m.upColors, name) }
+func (m *tuiModel) paintKey(name string) string  { return paint(m.keyColors, name) }
+
+// schedCell 是调度单元的完整写法 (第 1 页供应商表首列): 供应商(key), 两段各上各的色。
+// 这张表一行就是一个调度单元, 省略 key 会让两行同名, 所以永远写全。
+func (m *tuiModel) schedCell(provDisp, keyDisp string) string {
+	return m.paintProv(provDisp) + "(" + m.paintKey(keyDisp) + ")"
+}
+
+// schedLabel 是调度单元在表 2 / 第 3 页 / 事件文案里的写法: 该供应商有多把 api_key 时写
+// 供应商(key), 只有一把就只写供应商名 (key 没有区分作用)。两段各上各的色。
+func (m *tuiModel) schedLabel(provDisp, keyDisp string, multiKey bool) string {
+	if !multiKey {
+		return m.paintProv(provDisp)
+	}
+	return schedLabelText(m.paintProv(provDisp), m.paintKey(keyDisp), true)
+}
+
+// colorSchedLabel 给已经拼好的调度单元标签上色 (事件正文里只剩拼好的串儿: "ustc(ustc1)"
+// 或 "ustc"): 括号前是供应商, 括号内是 api_key, 各取自己的色。
+func (m *tuiModel) colorSchedLabel(s string) string {
+	if s == "" {
+		return ""
+	}
+	if i := strings.IndexByte(s, '('); i > 0 && strings.HasSuffix(s, ")") {
+		return m.paintProv(s[:i]) + "(" + m.paintKey(s[i+1:len(s)-1]) + ")"
+	}
+	return m.paintProv(s)
 }
 
 // logicalName 给逻辑名上它的专属色; 配置里没有的名字 (如已删掉的别名) 原样返回。
@@ -322,14 +366,6 @@ func (m *tuiModel) logicalName(name string) string {
 	}
 	return name
 }
-
-// eventCandRe 匹配正文里带候选参数的阶段词: sem(up) / freq(up) / queue(up/mod) /
-// switch(up/mod) / retry(up/mod); 参数里第一个 "/" 之前是供应商, 之后是真实模型。
-var eventCandRe = regexp.MustCompile(`(sem|freq|queue|switch|retry)\(([^)/]+)(/[^)]+)?\)`)
-
-// eventAbnRe 匹配异常过渡词 retry / switch: 换候选与同候选重试都算异常分支, 整个词上
-// 黄字 (参数里的供应商名仍带专属色, 由 paintOver 在 reset 之后补回黄色)。
-var eventAbnRe = regexp.MustCompile(`\b(retry|switch)(\([^)]*\))?`)
 
 // eventOKRe 匹配正文里的成功收尾词 ok(200): 只给这一个词上绿字。
 var eventOKRe = regexp.MustCompile(`\b(ok)(\([^)]*\))`)
@@ -347,24 +383,60 @@ func paintOver(color, s string) string {
 }
 
 // colorEventBody 给事件正文上色: 失败结局 fail(原因) 红字, 异常过渡词 switch / retry
-// 黄字, 成功收尾词 ok(200) 绿字; 阶段词参数里的供应商名用各页同款专属色 (模型部分、
-// new(逻辑名) 与 reject 的参数不动; 逻辑名只在标识列上色), 其余文字保持终端前景色。
+// 黄字, 成功收尾词 ok(200) 绿字; 阶段词参数里的调度单元 (供应商 + api_key) 取各页同款
+// 专属色 (queue 只写模型、new 写逻辑名、reject 写原因, 都不上色), 其余文字保持终端前景色。
 func (m *tuiModel) colorEventBody(s string) string {
-	if len(m.upColors) > 0 {
-		s = eventCandRe.ReplaceAllStringFunc(s, func(tok string) string {
-			open := strings.IndexByte(tok, '(')
-			param := tok[open+1 : len(tok)-1]
-			up := param
-			if i := strings.IndexByte(param, '/'); i >= 0 {
-				up = param[:i]
-			}
-			return tok[:open+1] + m.upName(up) + param[len(up):] + ")"
-		})
-	}
-	s = eventAbnRe.ReplaceAllStringFunc(s, func(tok string) string { return paintOver(tuiYell, tok) })
+	s = m.colorStageWords(s)
 	s = eventFailRe.ReplaceAllStringFunc(s, func(tok string) string { return paintOver(tuiRed, tok) })
 	s = eventAbortRe.ReplaceAllStringFunc(s, func(tok string) string { return paintOver(tuiRed, tok) })
 	return eventOKRe.ReplaceAllString(s, tuiGreen+"$1$2"+tuiReset)
+}
+
+// colorStageWords 给过渡词里的调度单元上专属色: 正文按阶段分隔符拆成一个个过渡词, 逐个
+// 判断该不该上色 (参数里有括号嵌套, 用正则不好切, 拆词后按词处理).
+func (m *tuiModel) colorStageWords(s string) string {
+	if len(m.upColors) == 0 && len(m.keyColors) == 0 {
+		return s
+	}
+	toks := strings.Split(s, stageSep)
+	for i, t := range toks {
+		toks[i] = m.colorStageToken(t)
+	}
+	return strings.Join(toks, stageSep)
+}
+
+// colorStageToken 给一个过渡词上色: sem 的参数是调度单元 (供应商 + api_key 各取自己的
+// 专属色), switch / retry 的参数是候选 (调度单元段上专属色, 整词再上黄字), queue 只写
+// 模型、new 写逻辑名, 都不上色。
+func (m *tuiModel) colorStageToken(t string) string {
+	word, param, ok := splitCall(t)
+	if !ok {
+		// 不带参数的转折词 (老文案 / 收尾形态) 整词黄字。
+		if base := stageBase(t); base == "switch" || base == "retry" {
+			return paintOver(tuiYell, t)
+		}
+		return t
+	}
+	switch word {
+	case "sem":
+		return word + "(" + m.colorSchedLabel(param) + ")"
+	case "switch", "retry":
+		head, tail := param, ""
+		if i := strings.IndexByte(param, '/'); i >= 0 {
+			head, tail = param[:i], param[i:]
+		}
+		return paintOver(tuiYell, word+"("+m.colorSchedLabel(head)+tail+")")
+	}
+	return t
+}
+
+// splitCall 把 "sem(ustc(ustc1))" 拆成词名与括号里的参数; 不是「词(参数)」形状时 ok=false。
+func splitCall(t string) (word, param string, ok bool) {
+	open := strings.IndexByte(t, '(')
+	if open <= 0 || !strings.HasSuffix(t, ")") {
+		return "", "", false
+	}
+	return t[:open], t[open+1 : len(t)-1], true
 }
 
 // routeRows 按最后使用时间降序 (最近用过的排最上面); 同一时刻的按请求数兜底。
