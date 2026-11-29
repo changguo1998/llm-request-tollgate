@@ -9,9 +9,9 @@ import (
 	"time"
 )
 
-// 第 1 列: 供应商区换成只读的调度单元声明值 (每个 (provider, key) 一行, rpm_limit /
-// concurrency 没写的写 "-"); 第 2 / 3 列: 逻辑分组树, 组名一行 + 成员各占一行缩进,
-// 标题跨两栏只画一次, 组数与候选条数写在标题里。
+// 第 1 列: 调度单元区只读 (§6 第 6 行), 每个 (provider, key) 一行, 展示名后跟声明值
+// rpm 与并发 (没写的写 "-", 不写列标题); 第 2 / 3 列: 逻辑分组树, 组名一行 + 成员各占
+// 一行缩进, 标题跨两栏只画一次, 组数与候选条数写在标题里。
 func TestDrawSettingsV1Groups(t *testing.T) {
 	cfg := writeFixture(t, fixtureConfigJSON)
 	m := newTUIModel(cfg)
@@ -30,7 +30,7 @@ func TestDrawSettingsV1Groups(t *testing.T) {
 	m.drawSettings(c, 40)
 	plain := stripANSI(c.b.String())
 	for _, want := range []string{
-		"调度单元 (只读)", "p1(k1)", "p1(k2)", "rpm=-", "并发=-",
+		"调度单元 (只读)", "p1(k1)  -  -", "p1(k2)  -  -", "p2      -  -",
 		"逻辑分组 (过滤: -, 2 组 3 条候选)",
 		"g1", "g2",
 		"p1(k1)/m1", "p1(k2)/m2", // g1 的两条成员: 同一家两把 key, 带 (key)
@@ -44,10 +44,42 @@ func TestDrawSettingsV1Groups(t *testing.T) {
 	if n := strings.Count(plain, "逻辑分组"); n != 1 {
 		t.Errorf("逻辑分组标题应只画一次, 实际 %d 次", n)
 	}
-	// 旧面板 (模型权重 / 优先级) 不再出现。
-	for _, gone := range []string{"M 0", "priority=", "模型+组", "黑名单"} {
+	// 旧面板 (模型权重 / 优先级) 不再出现; 声明值也不再带 rpm= / 并发= 这种行内标签。
+	for _, gone := range []string{"M 0", "priority=", "模型+组", "黑名单", "rpm=", "并发="} {
 		if strings.Contains(plain, gone) {
 			t.Errorf("v1 设置页不该再出现 %q:\n%s", gone, plain)
+		}
+	}
+}
+
+// 调度单元的三列各自对齐: 名称左对齐, 声明的 rpm 与并发右对齐 (同一列的最后一位对齐)。
+func TestDrawSettingsUnitColumns(t *testing.T) {
+	body := strings.NewReplacer(
+		`"k1": {"env": "TOLLGATE_TUI_FIXTURE_KEY_1"}`,
+		`"k1": {"env": "TOLLGATE_TUI_FIXTURE_KEY_1", "rpm_limit": 60, "concurrency": 8}`,
+		`"k2": {"env": "TOLLGATE_TUI_FIXTURE_KEY_2"}`,
+		`"k2": {"env": "TOLLGATE_TUI_FIXTURE_KEY_2", "rpm_limit": 5}`,
+	).Replace(fixtureConfigJSON)
+	cfg := writeFixture(t, body)
+	m := newTUIModel(cfg)
+	m.cols = 132
+	m.prio = newTuiEditor(cfg)
+	m.tab = tabSettings
+	if !m.prio.usable() {
+		t.Fatalf("编辑器装载失败: %v", m.prio.err)
+	}
+	m.prio.message, m.prio.msgAt = "", time.Time{}
+	c := &tuiCanvas{cols: m.cols}
+	m.drawSettings(c, 40)
+	plain := stripANSI(c.b.String())
+	// k1: 60 / 8; k2: 5 / -; k3 没写: - / -。数值右对齐 (两列各自最后一位对齐)。
+	for _, want := range []string{
+		"p1(k1)  60  8",
+		"p1(k2)   5  -",
+		"p2       -  -",
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("调度单元列没对齐, 缺少 %q:\n%s", want, plain)
 		}
 	}
 }

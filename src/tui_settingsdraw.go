@@ -57,25 +57,45 @@ func (m *tuiModel) settingsParamsCol(e *tuiEditor, body int) []string {
 }
 
 // settingsUnitLines 画只读的调度单元区: 每个 (provider, key) 一行, 带展示名与声明值
-// rpm_limit / concurrency (没写写 -)。行数不超过内容区剩下的高度 (标题也占一行)。
+// rpm_limit / concurrency (没写写 -)。三列各自对齐 (名称左对齐, 两个数值右对齐), 不写
+// 列标题, 顺序固定是 rpm 在前、并发在后。行数不超过内容区剩下的高度 (标题也占一行)。
 func (m *tuiModel) settingsUnitLines(e *tuiEditor, col1 []string, body int) []string {
 	if body-len(col1) < 2 {
 		return col1
 	}
 	col1 = append(col1, settingsTitle("调度单元 (只读)", false))
+	w := unitColWidths(e.units)
 	for _, u := range e.units {
 		if len(col1) >= body {
 			break
 		}
-		col1 = append(col1, settingsUnitLine(u))
+		col1 = append(col1, settingsUnitLine(u, w))
 	}
 	return col1
 }
 
-// settingsUnitLine 是一个调度单元的显示行: 展示名 + 声明值 (只读, 灰字标签)。
-func settingsUnitLine(u tuiUnit) string {
-	return tuiIndent + u.disp + "  " + tuiGray + "rpm=" + tuiReset + u.rpm +
-		"  " + tuiGray + "并发=" + tuiReset + u.conc
+// unitCols 是调度单元三列的内容宽度: 名称列取最长的展示名, 两个数值列各取最宽的值。
+type unitCols struct{ name, rpm, conc int }
+
+// unitGap 是调度单元三列之间的间隔 (字符)。
+const unitGap = 2
+
+// unitColWidths 量出调度单元三列的宽度 (按显示宽度算, 中文占两格)。
+func unitColWidths(units []tuiUnit) unitCols {
+	var w unitCols
+	for _, u := range units {
+		w.name = max(w.name, tuiWidth(u.disp))
+		w.rpm = max(w.rpm, tuiWidth(u.rpm))
+		w.conc = max(w.conc, tuiWidth(u.conc))
+	}
+	return w
+}
+
+// settingsUnitLine 是一个调度单元的显示行: 展示名 (左对齐) + 声明 rpm + 声明并发
+// (两个数值右对齐, 同一列的最后一位对齐)。
+func settingsUnitLine(u tuiUnit, w unitCols) string {
+	return tuiIndent + u.disp + strings.Repeat(" ", w.name-tuiWidth(u.disp)) +
+		tuiPadLeft(u.rpm, w.rpm+unitGap) + tuiPadLeft(u.conc, w.conc+unitGap)
 }
 
 // settingsGateLines 画全局参数区: 标签左对齐; 冒号后补齐到固定数字列, 数字右对齐

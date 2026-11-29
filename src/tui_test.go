@@ -289,7 +289,7 @@ func TestUpstreamNameColored(t *testing.T) {
 	openTestPTY(t, 60, 120)
 	m := newTUIModel("cfg")
 	m.tab = tabActive
-	m.pulse.Cands = []candView{{ID: "ustc/k1", Provider: "ustc", Key: "k1", SoftCap: 1}}
+	m.pulse.Cands = []candView{{ID: "ustc/k1", Provider: "ustc", Key: "k1", SoftCap: 1, KeyCount: 2}}
 	raw := m.draw()
 	want := m.upColors["ustc"] + "ustc" + tuiReset + "(" + m.keyColors["k1"] + "k1" + tuiReset + ")"
 	if !strings.Contains(raw, want) {

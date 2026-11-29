@@ -54,4 +54,27 @@ func TestCandViewsLongestGroupLockAndOrder(t *testing.T) {
 	if v.ModelQueue != 2 {
 		t.Errorf("调度单元的模型队列合计应为 2, 得到 %d", v.ModelQueue)
 	}
+	// 这家只有一把 key: 界面省略 api_key (只写供应商名)。
+	if v.KeyCount != 1 {
+		t.Errorf("单 key 供应商的调度单元 key_count 应为 1: %+v", v)
+	}
+}
+
+// 调度单元快照带上「该 provider 有几把 api_key」: 多 key 的供应商 key_count 为 2, 界面
+// 据此保留 (key); 同一家的两个调度单元各占一行。
+func TestCandViewsMultiKey(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1/v1")
+	addTestUp(t, cfg, "u2", "p1", "k2", "m2", "http://127.0.0.1:1/v1", "real-b")
+	cfg.Groups = map[string][]string{"g1": {"u1", "u2"}}
+	a := newTestAppCfg(t, cfg)
+
+	vs := a.candViews()
+	if len(vs) != 2 {
+		t.Fatalf("同一家的两把 key 应是两个调度单元, 得到 %d: %+v", len(vs), vs)
+	}
+	for _, v := range vs {
+		if v.KeyCount != 2 {
+			t.Errorf("p1 有两把 key, 调度单元 %s 的 key_count 应为 2: %+v", v.ID, v)
+		}
+	}
 }

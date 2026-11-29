@@ -329,8 +329,8 @@ func paint(colors map[string]string, name string) string {
 func (m *tuiModel) paintProv(name string) string { return paint(m.upColors, name) }
 func (m *tuiModel) paintKey(name string) string  { return paint(m.keyColors, name) }
 
-// schedCell 是调度单元的完整写法 (第 1 页供应商表首列): 供应商(key), 两段各上各的色。
-// 这张表一行就是一个调度单元, 省略 key 会让两行同名, 所以永远写全。
+// schedCell 是调度单元带 api_key 的写法: 供应商(key), 两段各上各的色。第 1 页供应商表
+// 只在供应商有多把 api_key 时用它 (省略 key 会让两行同名); 单 key 的供应商见表 schedLabel。
 func (m *tuiModel) schedCell(provDisp, keyDisp string) string {
 	return m.paintProv(provDisp) + "(" + m.paintKey(keyDisp) + ")"
 }

@@ -76,6 +76,7 @@ func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, no
 	v.ProviderDisp, v.KeyDisp = s.provider, s.key
 	if cfg != nil {
 		v.ProviderDisp, v.KeyDisp = cfg.providerName(s.provider), cfg.keyName(s.key)
+		v.KeyCount = cfg.KeyCount[s.provider]
 	}
 	v.Display = v.ProviderDisp + "(" + v.KeyDisp + ")"
 	if left := s.nextSend.Sub(now); left > 0 {

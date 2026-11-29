@@ -139,9 +139,16 @@ func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
 	return row
 }
 
-// schedName 是上游表首列的调度单元名: 显示名 provider-1(key-1) (§6 第 1 行), 两段各上
-// 各的专属色 —— 供应商色按供应商分配, 同一家的两个调度单元同色, 靠没省略的 api_key 区分。
-// 老对端没给显示名时退回表键, 免得首列空着。
+// multiKey 报告该调度单元所属的供应商是否有多把 api_key: 观测面给的 key_count 正好是 1
+// 之外 (含老对端没给这个字段的 0) 都按多把处理, 保留 key, 免得两行同名。
+func (c candView) multiKey() bool {
+	return c.KeyCount != 1
+}
+
+// schedName 是上游表首列的调度单元名: 该供应商有多把 api_key 时写显示名
+// provider-1(key-1) (§6 第 1 行), 两段各上各的专属色 —— 供应商色按供应商分配, 同一家的
+// 两个调度单元同色, 靠没省略的 api_key 区分; 只有一把 api_key 时只写供应商名 (key 没有
+// 区分作用, 一行一个调度单元也不会重名)。老对端没给显示名时退回表键, 免得首列空着。
 func (m *tuiModel) schedName(cand candView) string {
 	prov, key := cand.ProviderDisp, cand.KeyDisp
 	if prov == "" {
@@ -153,8 +160,8 @@ func (m *tuiModel) schedName(cand candView) string {
 	switch {
 	case prov == "" && key == "":
 		return cand.ID
-	case key == "":
-		return paint(m.upColors, prov)
+	case key == "" || !cand.multiKey():
+		return m.paintProv(prov)
 	}
 	return m.schedCell(prov, key)
 }

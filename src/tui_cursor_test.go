@@ -9,12 +9,14 @@ import (
 	"testing"
 )
 
-// 供应商表首列是显示名 provider-1(key-1) (§6 第 1 行): 供应商与 api_key 各上各的专属色;
+// 供应商表首列是调度单元名 (§6 第 1 行): 该供应商有多把 api_key 时写显示名
+// provider-1(key-1), 供应商与 api_key 各上各的专属色; 只有一把 key 时只写供应商名;
 // 没有显示名时退回表键。
 func TestUpstreamRowDisplayName(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.cols = 120
-	cand := candView{ID: "p1/k1", Provider: "p1", Key: "k1", ProviderDisp: "provider-1", KeyDisp: "key-1", SoftCap: 2}
+	cand := candView{ID: "p1/k1", Provider: "p1", Key: "k1", ProviderDisp: "provider-1",
+		KeyDisp: "key-1", SoftCap: 2, KeyCount: 2}
 	m.pulse.Cands = []candView{cand}
 	_ = m.draw() // 画一帧才有专属色
 
@@ -23,11 +25,21 @@ func TestUpstreamRowDisplayName(t *testing.T) {
 	if row[0] != want {
 		t.Errorf("首列应为显示名 %q, 得到 %q", want, row[0])
 	}
-	plain := candView{ID: "p1/k1", Provider: "p1", Key: "k1", SoftCap: 2}
+	plain := candView{ID: "p1/k1", Provider: "p1", Key: "k1", SoftCap: 2, KeyCount: 2}
 	got := m.upstreamRow(plain, nil)[0]
 	wantPlain := m.upColors["p1"] + "p1" + tuiReset + "(" + m.keyColors["k1"] + "k1" + tuiReset + ")"
 	if got != wantPlain {
 		t.Errorf("没有显示名时应退回表键 %q, 得到 %q", wantPlain, got)
+	}
+	// 单 key 的供应商: 省略 key, 只剩供应商名 (带供应商专属色)。
+	single := candView{ID: "p2/k3", Provider: "p2", Key: "k3", SoftCap: 1, KeyCount: 1}
+	if got, want := m.upstreamRow(single, nil)[0], m.paintProv("p2"); got != want {
+		t.Errorf("单 key 的供应商应只写供应商名 %q, 得到 %q", want, got)
+	}
+	// 老对端没给 key_count (0): 不知道有几把 key, 保留 key, 与升级前一致。
+	old := candView{ID: "p2/k3", Provider: "p2", Key: "k3", SoftCap: 1}
+	if got, want := m.upstreamRow(old, nil)[0], m.schedCell("p2", "k3"); got != want {
+		t.Errorf("没有 key_count 时应保留 key %q, 得到 %q", want, got)
 	}
 }
 
