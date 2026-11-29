@@ -93,59 +93,48 @@ func TestFlowGateCountdownTicks(t *testing.T) {
 	}
 }
 
-// 候选快照: 队列 / 锁 / 退避都能被 TUI 看到 (只读, 不改调度状态)。
+// 调度单元快照: 队列 / 锁 / 退避都能被 TUI 看到 (只读, 不改调度状态)。
 func TestCandViewSnapshot(t *testing.T) {
-	a, err := newApp(&Config{
-		Listen: "127.0.0.1:0", LogPath: filepath.Join(t.TempDir(), "req.jsonl"),
-		Upstreams: []UpstreamCfg{{
-			ID: "up1", BaseURL: "http://127.0.0.1:1/v1",
-			Models: []ModelCfg{{ID: "real-m1", Billing: "g1"}, {ID: "real-m2", Billing: "g2"}},
-		}},
-	})
-	if err != nil {
-		t.Fatalf("newApp: %v", err)
-	}
-	defer func() {
-		if a.logW != nil {
-			a.logW.Close()
-		}
-	}()
-	c := a.cands["up1"]
+	cfg := testConfig(t, "http://127.0.0.1:1/v1")
+	addTestUp(t, cfg, "u2", "p1", "k1", "m2", "http://127.0.0.1:1/v1", "real-m2")
+	cfg.Models["m1"].Name = "real-m1"
+	cfg.Groups = map[string][]string{"g-m1": {"u1"}, "g-m2": {"u2"}}
+	a := newTestAppCfg(t, cfg)
+
+	c := a.cands["u1"]
 	if c == nil {
-		t.Fatal("上游没有调度器")
+		t.Fatal("候选没有调度状态")
 	}
-	c.lockGroup("g1", "quota", 10*time.Minute, "")
+	c.lockKind(lockQuota, lockQuota, 10*time.Minute, "")
 	c.mu.Lock()
 	c.inFlight, c.softCap = 2, 3
-	// 两层队列各放一笔: 观测面的 Queue 是两段之和。
+	// 两层队列各放一笔: 流量队列在调度单元上, 模型队列在候选自己身上。
 	c.enqueueLocked(&ticket{c: c, model: "real-m1"}, queueFlow)
 	c.enqueueLocked(&ticket{c: c, model: "real-m1"}, queueModel)
 	c.mu.Unlock()
 
 	vs := a.candViews()
 	if len(vs) != 1 {
-		t.Fatalf("应有 1 个候选, 得到 %d", len(vs))
+		t.Fatalf("同一 (provider, key) 应合成 1 行, 得到 %d", len(vs))
 	}
 	v := vs[0]
-	if v.ID != "up1" || v.InFlight != 2 || v.SoftCap != 3 || v.Queue != 2 {
-		t.Errorf("候选计数不对: %+v", v)
+	if v.ID != schedKey("p1", "k1") || v.InFlight != 2 || v.SoftCap != 3 || v.Queue != 1 || v.ModelQueue != 1 {
+		t.Errorf("调度单元的计数不对: %+v", v)
 	}
-	if v.LockMs <= 0 || v.LockWhy != "quota" {
-		t.Errorf("组额度锁没被看到: %+v", v)
+	if v.LockMs <= 0 || v.LockWhy != lockQuota {
+		t.Errorf("额度锁没被看到: %+v", v)
 	}
-	// 记账组快照: 配置声明的组都列出来, 有锁的带剩余, 没锁的是 0。
-	if len(v.Groups) != 2 || v.Groups[0].Name != "g1" || v.Groups[0].LockMs <= 0 ||
-		v.Groups[1].Name != "g2" || v.Groups[1].LockMs != 0 {
-		t.Errorf("记账组快照不对: %+v", v.Groups)
+	// 锁种快照: 当前挡路的锁种各列一条, 带剩余时长。
+	if len(v.Groups) != 1 || v.Groups[0].Name != lockQuota || v.Groups[0].LockMs <= 0 {
+		t.Errorf("锁种快照不对: %+v", v.Groups)
 	}
-	// 模型视角: 只列进过队列的 上游/模型 (real-m1), 配置里没用过的 (real-m2) 不出现;
-	// 队列 / 退避 / 熔断锁 / 失败数各就各位。
+	// 模型视角: 每条候选一行, 失败数 / 退避 / 熔断锁 / 队列各就各位。
 	c.mu.Lock()
 	g := c.gate("real-m1")
 	g.fails = 2
 	g.pausedUntil = time.Now().Add(20 * time.Second)
 	c.mu.Unlock()
-	c.lockModel("real-m1", "breaker", 5*time.Minute, "")
+	c.lockKind(lockBreaker, lockBreaker, 5*time.Minute, "")
 
 	v = a.candViews()[0]
 	byModel := map[string]candModelLock{}
@@ -156,11 +145,13 @@ func TestCandViewSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatalf("real-m1 没出现在模型视角里: %+v", v.Models)
 	}
-	if m1.Queue != 1 || m1.Fails != 2 || m1.PausedMs <= 0 || m1.LeftMs <= 0 || m1.Why != "breaker" {
+	if m1.Queue != 1 || m1.Fails != 2 || m1.PausedMs <= 0 || m1.LeftMs <= 0 || m1.Why != lockQuota {
 		t.Errorf("real-m1 的状态不对: %+v", m1)
 	}
-	if m2, ok := byModel["real-m2"]; ok {
-		t.Errorf("没进过队列的模型不该出现: %+v", m2)
+	if m2, ok := byModel["real-m2"]; !ok {
+		t.Errorf("另一条候选也该出现在模型视角里: %+v", v.Models)
+	} else if m2.Fails != 0 || m2.PausedMs != 0 || m2.LeftMs != 0 {
+		t.Errorf("没出错的那条候选不该带失败 / 退避 / 锁: %+v", m2)
 	}
 }
 
@@ -282,7 +273,7 @@ func TestUpstreamNameColored(t *testing.T) {
 	openTestPTY(t, 60, 120)
 	m := newTUIModel("cfg")
 	m.tab = tabActive
-	m.pulse.Cands = []candView{{ID: "ustc", SoftCap: 1, Groups: []candGroup{{Name: ""}}}}
+	m.pulse.Cands = []candView{{ID: "ustc", SoftCap: 1}}
 	raw := m.draw()
 	want := m.upColors["ustc"] + "ustc" + tuiReset
 	if !strings.Contains(raw, want) {

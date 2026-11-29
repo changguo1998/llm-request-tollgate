@@ -5,7 +5,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,17 +14,30 @@ import (
 	"time"
 )
 
+// stickyTestConfig 是第 1 页模型表用的 v1 配置: 两个 provider / 两把 key, 逻辑名 m1 的
+// 候选链 [u1(real-1), u2(real-2)], m2 的候选链 [u2b(real-2b)]。
 const stickyTestConfig = `{
     "listen": "127.0.0.1:8787",
     "log_path": "var/requests.jsonl",
-    "upstreams": [
-        { "id": "u1", "base_url": "http://u1.invalid/v1", "models": [
-            {"id": "real-1", "alias": "m1"}
-        ]},
-        { "id": "u2", "base_url": "http://u2.invalid/v1", "models": [
-            {"id": "real-2", "alias": "m1"}, {"id": "real-2b", "alias": "m2"}
-        ]}
-    ]
+    "providers": {
+        "u1": {"base_url": "http://u1.invalid/v1"},
+        "u2": {"base_url": "http://u2.invalid/v1"}
+    },
+    "api_keys": {
+        "k1": {"env": "TOLLGATE_TUI_KEY_1"},
+        "k2": {"env": "TOLLGATE_TUI_KEY_2"}
+    },
+    "models": {
+        "real-1": {"name": "real-1"},
+        "real-2": {"name": "real-2"},
+        "real-2b": {"name": "real-2b"}
+    },
+    "upstreams": {
+        "u1": {"provider": "u1", "key": "k1", "model": "real-1"},
+        "u2": {"provider": "u2", "key": "k2", "model": "real-2"},
+        "u2b": {"provider": "u2", "key": "k2", "model": "real-2b"}
+    },
+    "groups": {"m1": ["u1", "u2"], "m2": ["u2b"]}
 }`
 
 func stickyFixture(t *testing.T) string {
@@ -53,7 +65,7 @@ func stickyStore(t *testing.T, cfg string) {
 }
 
 // flowFixture 给第 1 页准备两行日志聚合 (m1/u1/real-1 更新, m2/u2/real-2 稍旧) 与
-// 两个上游 (u1 声明了一个命名记账组 g1)。
+// 两个调度单元 (u1 身上有一个 quota 锁, 上游表因此铺出一列 quota)。
 func flowFixture(t *testing.T) *tuiModel {
 	t.Helper()
 	cfg := stickyFixture(t)
@@ -69,8 +81,8 @@ func flowFixture(t *testing.T) *tuiModel {
 			Reqs: 1, Total: 50, Last: now.Add(-time.Minute)},
 	}
 	m.pulse.Cands = []candView{
-		{ID: "u1", SoftCap: 2, Groups: []candGroup{{Name: defaultGroup}, {Name: "g1"}}},
-		{ID: "u2", SoftCap: 2, Groups: []candGroup{{Name: defaultGroup}}},
+		{ID: "u1", SoftCap: 2, Groups: []candGroup{{Name: lockQuota, LockMs: 60000}}},
+		{ID: "u2", SoftCap: 2},
 	}
 	return m
 }
@@ -157,189 +169,6 @@ func TestSettingsPageDropsSticky(t *testing.T) {
 	}
 }
 
-// 组 (别名的别名) 仍是配置内容: settings 模型面板照旧列出成员逻辑名 (不展开上游),
-// 组行不带权重; 粘性偏好已归第 1 页, 这里不再标星。
-func TestSettingsModelPanelListsGroups(t *testing.T) {
-	cfg := filepath.Join(t.TempDir(), "tollgate.json")
-	if err := os.WriteFile(cfg, []byte(`{
-	    "listen": "127.0.0.1:8787",
-	    "upstreams": [
-	        { "id": "u1", "base_url": "http://u1.invalid/v1", "models": [
-	            {"id": "real-1", "alias": "m1"}
-	        ]},
-	        { "id": "u2", "base_url": "http://u2.invalid/v1", "models": [
-	            {"id": "real-2", "alias": "m1"}, {"id": "real-2b", "alias": "m2"}
-	        ]}
-	    ],
-	    "groups": {
-	        "g1": ["m2", "m1"]
-	    }
-	}`), 0o600); err != nil {
-		t.Fatalf("写配置: %v", err)
-	}
-	stickyStore(t, cfg)
-	m := newTUIModel(cfg)
-	m.prio = newTuiEditor(cfg)
-	m.tab = tabSettings
-	m.pulse.Sticky = map[string]stickyView{"g1": {Upstream: "u2", Model: "real-2"}}
-	s := stripANSI(m.draw())
-	// 组名标题不带「组」字 (靠黄色区分), 组候选只列成员逻辑名 (不展开上游)。
-	if !strings.Contains(s, "g1") || strings.Contains(s, "组 g1") {
-		t.Errorf("组名标题不应带组字: %q", s)
-	}
-	if !strings.Contains(s, "  m2") || !strings.Contains(s, "  m1") {
-		t.Errorf("组候选应列成员逻辑名: %q", s)
-	}
-	if strings.Contains(s, "*") {
-		t.Errorf("settings 页不该再有偏好星号: %q", s)
-	}
-}
-
-// 组行不参与权重: 光标落在组行上时 +/- 走组内移动 (这里是单成员组, 移动是边界,
-// 没有反应), 别名行的优先级不变。
-func TestSettingsStickyGroupNoWeights(t *testing.T) {
-	cfg := filepath.Join(t.TempDir(), "tollgate.json")
-	if err := os.WriteFile(cfg, []byte(`{
-	    "listen": "127.0.0.1:8787",
-	    "upstreams": [
-	        { "id": "u1", "base_url": "http://u1.invalid/v1", "models": [
-	            {"id": "real-1", "alias": "m1"}
-	        ]}
-	    ],
-	    "groups": {"g1": ["m1"]}
-	}`), 0o600); err != nil {
-		t.Fatalf("写配置: %v", err)
-	}
-	stickyStore(t, cfg)
-	m := newTUIModel(cfg)
-	m.prio = newTuiEditor(cfg)
-	m.tab = tabSettings
-	m.prio.focus = 0
-	m.prio.modelSel = 1 // 组候选行
-	if r := m.prio.selected(); r != nil {
-		t.Fatalf("组候选行不该有可编辑的权重行, 实得 %+v", r)
-	}
-	m.prio.adjust(3)
-	if rows := m.prio.filtered(); len(rows) != 1 || prioOf(rows[0].model) != 0 {
-		t.Fatalf("组行上调权重不该改别名行: %+v", rows)
-	}
-}
-
-// 组行上的 +/- 在组内移动成员 (上移 = 靠近候选链首位, 优先级提高): 到边界再按没有
-// 反应 (不改配置、不标脏、不换提示), 成功时只改内存并标脏 (按 s 才落盘), 光标跟着被
-// 移动的成员走, 权重列一律不动。
-func TestSettingsGroupMemberMove(t *testing.T) {
-	dir := t.TempDir()
-	cfg := filepath.Join(dir, "tollgate.json")
-	store := filepath.Join(dir, "llm-models.json")
-	if err := os.WriteFile(store, []byte(`{
-	    "providers": {"u1": {"baseUrl": "http://u1.invalid/v1", "models": [
-	        {"id": "real-1"}, {"id": "real-2"}, {"id": "real-3"}
-	    ]}}
-	}`), 0o600); err != nil {
-		t.Fatalf("写 store: %v", err)
-	}
-	if err := os.WriteFile(cfg, []byte(`{
-	    "listen": "127.0.0.1:8787",
-	    "x_unknown": {"keep": true},
-	    "upstreams": [
-	        {"id": "u1", "base_url": "http://u1.invalid/v1", "models": [
-	            {"id": "real-1", "alias": "m1"},
-	            {"id": "real-2", "alias": "m2"},
-	            {"id": "real-3", "alias": "m3"}
-	        ]}
-	    ],
-	    "groups": {"g1": ["m1", "m2", "m3"]}
-	}`), 0o600); err != nil {
-		t.Fatalf("写配置: %v", err)
-	}
-	e := newTuiEditor(cfg)
-	if !e.usable() {
-		t.Fatalf("编辑器装载失败: %v", e.err)
-	}
-	// memberOrder 读组 g1 当前列出的成员顺序 (也就是展开候选链的顺序)。
-	memberOrder := func() string {
-		var got []string
-		for _, c := range e.cands() {
-			if c.isGroup && c.logical == "g1" {
-				got = append(got, c.member)
-			}
-		}
-		return strings.Join(got, ",")
-	}
-	// 光标放到成员 m2 那一行。
-	e.modelSel = -1
-	for i, c := range e.cands() {
-		if c.isGroup && c.logical == "g1" && c.member == "m2" {
-			e.modelSel = i
-			break
-		}
-	}
-	if e.modelSel < 0 {
-		t.Fatalf("模型面板里应有组行 g1/m2: %+v", e.cands())
-	}
-	if got := memberOrder(); got != "m1,m2,m3" {
-		t.Fatalf("初始组内顺序不对: %q", got)
-	}
-	e.adjust(-1) // 下移
-	if got := memberOrder(); got != "m1,m3,m2" {
-		t.Fatalf("下移后组内顺序应为 m1,m3,m2, 得到 %q", got)
-	}
-	if !e.dirty || !strings.Contains(e.message, "移到第 3 位") {
-		t.Errorf("移动应标脏并写反馈: dirty=%v msg=%q", e.dirty, e.message)
-	}
-	if p := e.pickAt(e.modelSel); p == nil || !p.isGroup || p.member != "m2" {
-		t.Errorf("光标应跟着被移动的成员: %+v", p)
-	}
-	e.adjust(1) // 上移回来
-	if got := memberOrder(); got != "m1,m2,m3" {
-		t.Fatalf("上移后应回到 m1,m2,m3, 得到 %q", got)
-	}
-	e.adjust(1) // 再上移到首位
-	if got := memberOrder(); got != "m2,m1,m3" {
-		t.Fatalf("再上移应到 m2,m1,m3, 得到 %q", got)
-	}
-	// 边界: m2 已在首位, 再上移没有反应 (不标脏、不改顺序、不换提示)。
-	e.dirty, e.message = false, "原样"
-	e.adjust(1)
-	if e.dirty || memberOrder() != "m2,m1,m3" || e.message != "原样" {
-		t.Errorf("边界上移不该有任何反应: dirty=%v 顺序=%q msg=%q", e.dirty, memberOrder(), e.message)
-	}
-	// 组行不是权重条目: 移动成员不改任何模型/provider 优先级。
-	for _, row := range e.filtered() {
-		if prioOf(row.model) != 0 {
-			t.Errorf("移动组成员不该改模型优先级: %s/%s = %d", row.provider, modelID(row.model), prioOf(row.model))
-		}
-	}
-	// 键位提示在组行上换措辞 (光标仍在 m2 这一组行)。
-	m := newTUIModel(cfg)
-	m.prio, m.tab = e, tabSettings
-	if !strings.Contains(m.hint(), "组内移成员") {
-		t.Errorf("光标在组行上时键位提示应说明组内移成员: %q", m.hint())
-	}
-	// 落盘: groups 按新顺序写回, 其余字段保留。
-	if err := e.save(); err != nil {
-		t.Fatalf("存盘: %v", err)
-	}
-	b, err := os.ReadFile(cfg)
-	if err != nil {
-		t.Fatalf("读回: %v", err)
-	}
-	var top struct {
-		Groups   map[string][]string `json:"groups"`
-		XUnknown map[string]any      `json:"x_unknown"`
-	}
-	if err := json.Unmarshal(b, &top); err != nil {
-		t.Fatalf("存出来的不是 JSON: %v", err)
-	}
-	if got := strings.Join(top.Groups["g1"], ","); got != "m2,m1,m3" {
-		t.Errorf("组内顺序应落盘为 m2,m1,m3, 得到 %q (%s)", got, b)
-	}
-	if _, ok := top.XUnknown["keep"]; !ok {
-		t.Errorf("没动过的字段丢了: %s", b)
-	}
-}
-
 // Enter 把光标所在的模型行置为该逻辑名的粘性偏好 (POST /sticky), c 清除; 失败写反馈行。
 // 逻辑名是组名时同样可以置 (组名对客户端与逻辑名无差别)。
 func TestFlowStickyKeysPost(t *testing.T) {
@@ -397,8 +226,8 @@ func TestFlowStickyKeysPost(t *testing.T) {
 	}
 }
 
-// u 解锁光标处的锁: 上游名 = 该上游全部锁 (不带 model/group), 命名组 = 只带 group,
-// 默认组写 group=def, 模型行 = upstream + model。
+// u 解锁光标处的锁: 上游名 = 该调度单元下每个候选各发一次 (控制接口按 U 键过滤),
+// 锁列 = 再加 kind, 模型行 = upstream + model。
 func TestFlowUnlockPost(t *testing.T) {
 	var got []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -409,8 +238,10 @@ func TestFlowUnlockPost(t *testing.T) {
 
 	m := flowFixture(t)
 	m.stateURL = srv.URL
-	m.pulse.Cands[0].Groups = []candGroup{
-		{Name: defaultGroup, LockMs: 60000}, {Name: "g1", LockMs: 60000},
+	// 该调度单元下两个候选 (U), 解锁按它们逐个发。
+	m.pulse.Cands[0].Models = []candModelLock{
+		{Upstream: "u1/real-1", Model: "real-1"},
+		{Upstream: "u1/real-2", Model: "real-2"},
 	}
 	pending := []byte{}
 	send := func() {
@@ -420,26 +251,21 @@ func TestFlowUnlockPost(t *testing.T) {
 	}
 	m.cur = flowCursor{table: 0, up: "u1", name: true}
 	send()
-	if len(got) != 1 || got[0] != "upstream=u1" {
-		t.Fatalf("上游名应只带 upstream, 实为 %v", got)
+	if len(got) != 2 || got[0] != "upstream=u1%2Freal-1" || got[1] != "upstream=u1%2Freal-2" {
+		t.Fatalf("上游名应对每个候选各发一次, 实为 %v", got)
 	}
-	m.cur = flowCursor{table: 0, up: "u1", group: "g1"}
+	m.cur = flowCursor{table: 0, up: "u1", group: lockQuota}
 	send()
-	if len(got) != 2 || got[1] != "group=g1&upstream=u1" {
-		t.Fatalf("命名组应带 upstream+group, 实为 %v", got)
-	}
-	m.cur = flowCursor{table: 0, up: "u1"} // 默认组 (group 是空串)
-	send()
-	if len(got) != 3 || !strings.Contains(got[2], "group=def") {
-		t.Fatalf("默认组应写 group=def, 实为 %v", got)
+	if len(got) != 4 || got[2] != "kind=quota&upstream=u1%2Freal-1" ||
+		got[3] != "kind=quota&upstream=u1%2Freal-2" {
+		t.Fatalf("锁列应带 upstream+kind, 实为 %v", got)
 	}
 	m.cur = flowCursor{table: 1, logical: "m1", up: "u1", model: "real-1"}
 	send()
-	if len(got) != 4 || !strings.Contains(got[3], "upstream=u1") ||
-		!strings.Contains(got[3], "model=real-1") || strings.Contains(got[3], "group=") {
+	if len(got) != 5 || got[4] != "model=real-1&upstream=u1" {
 		t.Fatalf("模型行应带 upstream+model, 实为 %v", got)
 	}
-	if !strings.Contains(m.flowMsg, "已解锁 m1") && !strings.Contains(m.flowMsg, "已解锁 u1/real-1") {
+	if !strings.Contains(m.flowMsg, "已解锁") {
 		t.Errorf("成功应写反馈行: %q", m.flowMsg)
 	}
 }
@@ -504,21 +330,17 @@ func TestFlowCursorMoves(t *testing.T) {
 		t.Fatalf("模型表首行再 k 应回上游表末行: %+v", m.cur)
 	}
 
-	// h/l: u1 行有 默认组 + 命名组 g1, 光标在上游名 -> 默认组 -> g1 -> 不动。
+	// h/l: u1 行有一列 quota 锁, 光标在上游名 -> quota 列 -> 不动。
 	m.cur = flowCursor{table: 0, up: "u1", name: true}
 	m.flowCol(1)
-	if m.cur.name || m.cur.group != defaultGroup {
-		t.Fatalf("l 应到默认组: %+v", m.cur)
+	if m.cur.name || m.cur.group != lockQuota {
+		t.Fatalf("l 应到 quota 锁列: %+v", m.cur)
 	}
 	m.flowCol(1)
-	if m.cur.name || m.cur.group != "g1" {
-		t.Fatalf("l 再到 g1: %+v", m.cur)
-	}
-	m.flowCol(1)
-	if m.cur.group != "g1" {
+	if m.cur.name || m.cur.group != lockQuota {
 		t.Fatalf("最后一格再 l 应停住: %+v", m.cur)
 	}
-	m.flowCol(-2)
+	m.flowCol(-1)
 	if !m.cur.name {
 		t.Fatalf("h 应回到上游名: %+v", m.cur)
 	}
@@ -547,14 +369,14 @@ func TestFlowCursorAnchorsRow(t *testing.T) {
 	}
 }
 
-// 光标格反显: 上游表选中记账组、模型表选中 上游/模型 时, 该格以反显开头 (格内颜色
+// 光标格反显: 上游表选中锁列、模型表选中 上游/模型 时, 该格以反显开头 (格内颜色
 // 保留, 每个 reset 后补一次反显)。
 func TestFlowCursorHighlight(t *testing.T) {
 	m := flowFixture(t)
-	m.cur = flowCursor{table: 0, up: "u1", group: "g1"}
+	m.cur = flowCursor{table: 0, up: "u1", group: lockQuota}
 	raw := m.draw()
-	if !strings.Contains(raw, tuiRev+tuiGreen+"g1") {
-		t.Errorf("选中的记账组应反显 (带组色): %q", raw)
+	if !strings.Contains(raw, tuiRev+tuiRedBright+"01:00") {
+		t.Errorf("选中的锁列应反显 (带锁色): %q", raw)
 	}
 
 	m.cur = flowCursor{table: 1, logical: "m1", up: "u1", model: "real-1"}

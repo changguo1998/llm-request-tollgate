@@ -1,11 +1,12 @@
-// tui_cursor.go: 第 1 页的行光标与行操作 (解锁 / 粘性偏好)。
+// tui_cursor.go: 第 1 页的行光标与行操作 (解锁 / 重置并发上限 / 粘性偏好)。
 //
-// 光标锚在行内容上 (上游 id / 记账组名 / 逻辑名 + 上游/模型), 行序随数据变化时仍钉在
+// 光标锚在行内容上 (调度单元 id / 锁种 / 逻辑名 + 上游/模型), 行序随数据变化时仍钉在
 // 同一行。j/k 上下移动 (上游表与模型表按页面顺序连着走, 到边界不绕回), h/l 在上游行
-// 的格子间左右走: 上游名 / 默认组 / 各命名的记账组 (模型行只有 上游/模型 一格)。
-// u 解锁光标处的锁: 上游名 = 该上游全部锁, 记账组 = 该组的额度锁, 模型行 = 该上游/模型
-// 的熔断锁与退避; Enter 把光标所在的模型行置为它所属逻辑名的粘性偏好, c 清除该逻辑名
-// 的偏好。写操作都走 HTTP (POST /unlock / POST /sticky): 同进程发给自己, -tui-state 发给
+// 的格子间左右走: 上游名 / 各锁种的锁列 (模型行只有 上游/模型 一格)。
+// u 解锁光标处的锁: 上游名 = 该调度单元下每个候选的全部锁, 锁种列 = 该锁种, 模型行 =
+// 该上游/模型的锁; R 把光标所在上游行的并发上限重置成配置声明值 (只认上游表行);
+// Enter 把光标所在的模型行置为它所属逻辑名的粘性偏好, c 清除该逻辑名的偏好。写操作都走
+// HTTP (POST /unlock / POST /cap/reset / POST /sticky): 同进程发给自己, -tui-state 发给
 // 被观测服务。
 //
 // 单独按下的 Esc 清掉光标: 上方两张表全都不选中 (没有反显格), 之后的 j/k 重新选起 (j 选
@@ -18,11 +19,12 @@ import (
 	"encoding/json"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
 // flowCursor 是第 1 页的光标锚点。
-//   - table 0 (上游表): up + name 选中上游名那一格; 否则选 group 那一列 (默认组是空串);
+//   - table 0 (上游表): up + name 选中上游名那一格; 否则选 group 那一个锁种列;
 //   - table 1 (模型表): logical + up + model 选中一行。
 //   - off: 单独按下的 Esc 清掉了光标, 不选中任何行 (其余字段作废)。
 type flowCursor struct {
@@ -36,7 +38,7 @@ type flowCursor struct {
 	off bool // Esc 清掉光标后为真: 不选中任何行, 直到再按 j/k
 }
 
-// flowUpRow 是上游表的一行可操作目标: 上游 id + 记账组 (默认组在前, 与上游表的列序一致)。
+// flowUpRow 是上游表的一行可操作目标: 调度单元 id + 可选的锁种列 (与上游表的列序一致)。
 type flowUpRow struct {
 	id     string
 	groups []string
@@ -60,14 +62,9 @@ func (m *tuiModel) flowNav() flowNav {
 
 func flowNavFrom(cands []candView, rows []*modelRow) flowNav {
 	var n flowNav
+	kinds := upstreamLockKinds(cands)
 	for _, c := range cands {
-		row := flowUpRow{id: c.ID, groups: []string{defaultGroup}}
-		for _, g := range c.Groups {
-			if g.Name != defaultGroup {
-				row.groups = append(row.groups, g.Name)
-			}
-		}
-		n.ups = append(n.ups, row)
+		n.ups = append(n.ups, flowUpRow{id: c.ID, groups: kinds})
 	}
 	for _, r := range rows {
 		n.models = append(n.models, flowModelRow{r.logical, r.up, r.model})
@@ -76,7 +73,7 @@ func flowNavFrom(cands []candView, rows []*modelRow) flowNav {
 }
 
 // resolve 把锚点钉到当前行序上: 锚点行不在了就退到同表第一行 (该表空了换另一张表);
-// 记账组不在了退回该行的上游名列。
+// 锁种列不在了退回该行的上游名列。
 func (n flowNav) resolve(c flowCursor) (flowCursor, bool) {
 	if c.off {
 		return c, false // 光标被 Esc 清掉: 不选中任何行, 也不退到第一行
@@ -141,7 +138,7 @@ func (n flowNav) rowOf(c flowCursor) int {
 	return len(n.ups)
 }
 
-// at 取整页第 i 个可操作行的锚点: 上游行尽量保住原来的记账组 (组不在就落到上游名列),
+// at 取整页第 i 个可操作行的锚点: 上游行尽量保住原来的锁种列 (列不在了就落到上游名列),
 // 模型行只有 上游/模型 一格。
 func (n flowNav) at(i int, want flowCursor) (flowCursor, bool) {
 	if i < 0 || i >= len(n.ups)+len(n.models) {
@@ -209,7 +206,7 @@ func (m *tuiModel) flowIdleExpire() {
 	m.clearFlowCursor()
 }
 
-// flowCol 左右移动光标 (h/l): 上游行在 上游名 / 默认组 / 命名的组合格之间走;
+// flowCol 左右移动光标 (h/l): 上游行在 上游名 / 各锁种列之间走;
 // 模型行只有 上游/模型 一格, h/l 不动。
 func (m *tuiModel) flowCol(d int) {
 	n := m.flowNav()
@@ -231,7 +228,7 @@ func (m *tuiModel) flowCol(d int) {
 		}
 		col = clampInt(col+d, 0, len(r.groups))
 		if col == 0 {
-			m.cur.name, m.cur.group = true, defaultGroup
+			m.cur.name, m.cur.group = true, ""
 		} else {
 			m.cur.name, m.cur.group = false, r.groups[col-1]
 		}
@@ -246,8 +243,9 @@ func (m *tuiModel) followCursorRow() {
 	m.flowMsg, m.flowErr = "", false
 }
 
-// flowUnlock 解锁光标处的锁 (u): 上游名 = 该上游全部锁; 记账组 = 该组额度锁;
-// 模型行 = 该 上游/模型 的熔断锁与退避。
+// flowUnlock 解锁光标处的锁 (u): 上游名 = 该调度单元下每个候选的全部锁;
+// 锁种列 = 该锁种; 模型行 = 该 上游/模型 的锁。控制接口按 U 键过滤 (§7.2),
+// 所以上游行按该行的候选逐个发, 清掉的锁数累加。
 func (m *tuiModel) flowUnlock() {
 	n := m.flowNav()
 	c, ok := n.resolve(m.cur)
@@ -260,30 +258,53 @@ func (m *tuiModel) flowUnlock() {
 		return
 	}
 	m.cur = c
-	q := url.Values{}
-	q.Set("upstream", c.up)
-	var what string
-	switch {
-	case c.table == 1:
+	if c.table == 1 {
+		q := url.Values{}
+		q.Set("upstream", c.up)
 		q.Set("model", c.model)
-		what = c.up + "/" + c.model
-	case !c.name:
-		g := c.group
-		if g == defaultGroup {
-			g, what = "def", c.up+" 的默认组"
-		} else {
-			what = c.up + " 的记账组 " + g
+		body, err := m.postSide("/unlock", q)
+		if err != nil {
+			m.flowFail("解锁失败: " + err.Error())
+			return
 		}
-		q.Set("group", g)
-	default:
-		what = c.up
-	}
-	body, err := m.postSide("/unlock", q)
-	if err != nil {
-		m.flowFail("解锁失败: " + err.Error())
+		m.flowOK("已解锁 " + c.up + "/" + c.model + " (" + strconv.Itoa(clearedCount(body)) + " 处)")
 		return
 	}
-	m.flowOK("已解锁 " + what + " (" + strconv.Itoa(clearedCount(body)) + " 处)")
+	cand, ok := m.schedCand(c.up)
+	if !ok {
+		m.flowFail("这一行不在观测面里, 不能解锁")
+		return
+	}
+	kind, what := "", schedName(cand)
+	if !c.name {
+		kind = c.group
+		what += " 的 " + kind + " 锁"
+	}
+	ups := make([]string, 0, len(cand.Models))
+	for _, md := range cand.Models {
+		if md.Upstream != "" {
+			ups = append(ups, md.Upstream)
+		}
+	}
+	if len(ups) == 0 {
+		m.flowFail("这一行没有候选, 没有锁可解")
+		return
+	}
+	total := 0
+	for _, u := range ups {
+		q := url.Values{}
+		q.Set("upstream", u)
+		if kind != "" {
+			q.Set("kind", kind)
+		}
+		body, err := m.postSide("/unlock", q)
+		if err != nil {
+			m.flowFail("解锁失败: " + err.Error())
+			return
+		}
+		total += clearedCount(body)
+	}
+	m.flowOK("已解锁 " + what + " (" + strconv.Itoa(total) + " 处)")
 }
 
 // clearedCount 读 /unlock 与 /sticky 响应里的 cleared 计数; 读不到就按 0。
@@ -295,6 +316,95 @@ func clearedCount(body []byte) int {
 		return 0
 	}
 	return v.Cleared
+}
+
+// flowCapReset 把光标所在上游行的并发上限重置为配置声明值 (R): 走 POST /cap/reset。
+// 只在上游表行生效 —— 光标在模型行、没选行或不在第 1 页时不做任何动作 (也不发请求,
+// 提示行同样不显示这个键)。
+func (m *tuiModel) flowCapReset() {
+	c, ok := m.flowCursorUp()
+	if !ok {
+		return
+	}
+	cand, ok := m.schedCand(c.up)
+	if !ok {
+		return
+	}
+	provider, key := candSchedKeys(cand)
+	if provider == "" || key == "" {
+		m.flowFail("这一行没有 provider / key 表键, 不能重置")
+		return
+	}
+	q := url.Values{}
+	q.Set("provider", provider)
+	q.Set("key", key)
+	body, err := m.postSide("/cap/reset", q)
+	if err != nil {
+		m.flowFail("重置并发上限失败: " + err.Error())
+		return
+	}
+	m.flowOK("已重置 " + schedName(cand) + " 的并发上限 (" + strconv.Itoa(resetCapOf(body)) + ")")
+}
+
+// flowCursorUp 取光标处的上游表行锚点 (不在上游表返回 false), 顺手把锚点钉回当前行序。
+func (m *tuiModel) flowCursorUp() (flowCursor, bool) {
+	n := m.flowNav()
+	c, ok := n.resolve(m.cur)
+	if !ok || c.table != 0 {
+		return flowCursor{}, false
+	}
+	m.cur = c
+	return c, true
+}
+
+// onUpstreamRow 判断光标是不是停在上游表的某一行上: R 键的提示行只在此时显示。
+// 画每一帧时 drawModelsBody 已把光标钉回当前行序, 这里只认当前锚点。
+func (m *tuiModel) onUpstreamRow() bool {
+	if m.cur.off || m.cur.table != 0 {
+		return false
+	}
+	_, ok := m.schedCand(m.cur.up)
+	return ok
+}
+
+// schedCand 按调度单元内部键 (ID) 取观测面里的那一行。
+func (m *tuiModel) schedCand(id string) (candView, bool) {
+	for _, c := range m.pulse.Cands {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return candView{}, false
+}
+
+// candSchedKeys 取调度单元的两个表键 (provider / key): 优先用观测面给的字段, 老载荷
+// 没带这两个字段时从内部键 provider/key 拆出来。
+func candSchedKeys(cand candView) (provider, key string) {
+	if cand.Provider != "" && cand.Key != "" {
+		return cand.Provider, cand.Key
+	}
+	provider, key, _ = strings.Cut(cand.ID, "/")
+	return provider, key
+}
+
+// schedName 是调度单元在反馈文案里的名字: 显示名优先, 缺显示名时退回表键。
+func schedName(cand candView) string {
+	if cand.Display != "" {
+		return cand.Display
+	}
+	p, k := candSchedKeys(cand)
+	return p + "(" + k + ")"
+}
+
+// resetCapOf 读 /cap/reset 响应里的 cap (重置后的并发上限); 读不到按 0。
+func resetCapOf(body []byte) int {
+	var v struct {
+		Cap int `json:"cap"`
+	}
+	if json.Unmarshal(body, &v) != nil {
+		return 0
+	}
+	return v.Cap
 }
 
 // flowStickySet 把光标所在的模型行置为它所属逻辑名的一次性偏好 (Enter)。

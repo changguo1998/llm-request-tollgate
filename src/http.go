@@ -55,19 +55,20 @@ func buildAttemptPayload(payload map[string]any, model string, includeUsage, str
 	return json.Marshal(p)
 }
 
-// keyPrefix 给出认证头里的 scheme: 显式配置优先; 缺省 Authorization 用 "Bearer ",
-// 其余头 (api-key / x-api-key 这类) 直接放裸 key。
-func (u *UpstreamCfg) keyPrefix() string {
-	if u.KeyPrefix != nil {
-		return *u.KeyPrefix
+// keyPlaceholder 是 provider 的 header 模板里代表真 key 的占位符。
+const keyPlaceholder = "${key}"
+
+// headerValue 把 header 模板里的 ${key} 换成该候选的真 key; 没有占位符就原样返回。
+func headerValue(tpl, key string) string {
+	if !strings.Contains(tpl, keyPlaceholder) {
+		return tpl
 	}
-	if strings.EqualFold(u.AuthHeader, "Authorization") {
-		return "Bearer "
-	}
-	return ""
+	return strings.ReplaceAll(tpl, keyPlaceholder, key)
 }
 
 // prepareOutboundHeaders 拷贝客户端头, 替换认证, 删 hop-by-hop 与 Accept-Encoding。
+// provider 的 header 模板逐个写入: 含 ${key} 的头用该候选的真 key 替换, 其余是静态覆盖;
+// 客户端的固定认证头始终先删, 免得把客户端自己的凭据带出去。
 func prepareOutboundHeaders(dst, src http.Header, up *UpstreamCfg) {
 	for k, vv := range src {
 		dst[k] = append([]string(nil), vv...)
@@ -79,11 +80,8 @@ func prepareOutboundHeaders(dst, src http.Header, up *UpstreamCfg) {
 		dst.Del(k)
 	}
 	dst.Del("Accept-Encoding")
-	if up.AuthHeader != "" {
-		dst.Set(up.AuthHeader, up.keyPrefix()+up.Key)
-	}
 	for k, v := range up.Headers {
-		dst.Set(k, v)
+		dst.Set(k, headerValue(v, up.KeyValue))
 	}
 }
 
@@ -133,26 +131,23 @@ func (a *App) aggregateMeta(chain []aliasTarget) modelMeta {
 	var maps []map[string]*string
 	for _, t := range chain {
 		up := a.upstreams[t.Upstream]
-		if up == nil {
+		if up == nil || up.ModelInfo == nil {
 			continue
 		}
-		for i := range up.Models {
-			m := &up.Models[i]
-			if m.ID != t.Model {
-				continue
-			}
-			if m.Reasoning {
-				meta.Reasoning = true
-			}
-			// 没有等级表的候选也参与合并: 它按同名映射补齐 (与 upsert 脚本一致)。
-			maps = append(maps, m.ThinkingLevelMap)
-			if m.ContextWindow > 0 && (meta.ContextWindow == 0 || m.ContextWindow < meta.ContextWindow) {
-				meta.ContextWindow = m.ContextWindow
-			}
-			if m.MaxTokens > 0 && (meta.MaxTokens == 0 || m.MaxTokens < meta.MaxTokens) {
-				meta.MaxTokens = m.MaxTokens
-			}
-			break
+		m := up.ModelInfo
+		if m.ID != t.Model {
+			continue
+		}
+		if m.Reasoning {
+			meta.Reasoning = true
+		}
+		// 没有等级表的候选也参与合并: 它按同名映射补齐 (与 upsert 脚本一致)。
+		maps = append(maps, m.ThinkingLevelMap)
+		if m.ContextWindow > 0 && (meta.ContextWindow == 0 || m.ContextWindow < meta.ContextWindow) {
+			meta.ContextWindow = m.ContextWindow
+		}
+		if m.MaxTokens > 0 && (meta.MaxTokens == 0 || m.MaxTokens < meta.MaxTokens) {
+			meta.MaxTokens = m.MaxTokens
 		}
 	}
 	meta.ThinkingLevelMap = mergeLevelMaps(maps)
@@ -390,9 +385,10 @@ func (a *App) stickySet(w http.ResponseWriter, logical, upstream, model string) 
 	})
 }
 
-// forceUnlock 强制解锁 (调试用): 清掉全部候选 (或指定 upstream) 的锁与连续错误计数, 落盘。
-// model / group 非空时按它们过滤。返回清掉的锁数。
-func (a *App) forceUnlock(upID, model, group string) int {
+// forceUnlock 强制解锁 (调试用): 清掉候选的锁与连续错误计数, 落盘。
+// upID 非空只清该候选 (U 键), 否则清全部; model 非空只清该真实模型的那条候选;
+// kind 非空只清该锁种。返回清掉的锁数。
+func (a *App) forceUnlock(upID, model, kind string) int {
 	a.mu.RLock()
 	cands := make([]*cand, 0, len(a.cands))
 	if upID != "" {
@@ -404,59 +400,75 @@ func (a *App) forceUnlock(upID, model, group string) int {
 			cands = append(cands, c)
 		}
 	}
+	ups := a.upstreams
 	a.mu.RUnlock()
 	total := 0
 	for _, c := range cands {
-		total += c.clearLocks(model, group)
+		if model != "" {
+			if up := ups[c.id]; up == nil || up.ModelName != model {
+				continue
+			}
+		}
+		switch {
+		case kind != "":
+			total += c.clearKind(kind)
+		case upID != "" || model != "":
+			total += c.clearLocks()
+		default:
+			total += c.clearLocks()
+		}
 	}
 	a.saveGateState()
 	a.evAdd("unlock", "", upID, model, "unlock(manual "+strconv.Itoa(total)+")")
 	return total
 }
 
-// forceUnlockGroup 只清某上游一个记账组的额度锁 (group 写作 def 时是默认组): 不动
-// 该上游的模型锁与并发试探锁。上游不存在或该组没锁时返回 0。同样落盘并记一条人工
-// 解锁事件。
-func (a *App) forceUnlockGroup(upID, group string) int {
+// serveCapReset 处理 POST /cap/reset?provider=p1&key=k1: 把该调度单元的并发上限重置成
+// 配置声明值 (没声明就是 1) 并落盘, 返回重置后的上限。
+func (a *App) serveCapReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only POST /cap/reset")
+		return
+	}
+	q := r.URL.Query()
+	provider, key := q.Get("provider"), q.Get("key")
+	if provider == "" || key == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "provider and key are required")
+		return
+	}
 	a.mu.RLock()
-	c := a.cands[upID]
+	s := a.scheds[schedKey(provider, key)]
+	declared := minSoftCap
+	if a.cfg != nil {
+		declared = a.cfg.declaredCap(key)
+	}
 	a.mu.RUnlock()
-	if c == nil {
-		return 0
+	if s == nil {
+		writeError(w, http.StatusNotFound, "not_found", "scheduler not found")
+		return
 	}
-	if group == "def" {
-		group = defaultGroup
-	}
-	n := c.clearGroupLock(group)
-	a.saveGateState()
-	a.evAdd("unlock", "", upID, "", "unlock(manual "+strconv.Itoa(n)+")")
-	return n
+	s.mu.Lock()
+	s.softCap = declared
+	s.mu.Unlock()
+	s.signal()
+	s.capChanged()
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]any{"provider": provider, "key": key, "cap": declared})
 }
 
 // serveUnlock 处理 POST /unlock (调试用强制解锁)。可用 query 过滤:
-//   - upstream + model: 只清该 上游/模型 的熔断锁与退避;
-//   - upstream + group: 只清该上游该记账组的额度锁 (`def` = 默认组), 不动模型锁;
-//   - upstream 单独: 清该上游的全部锁 (记账组 + 模型 + 并发试探);
+//   - upstream + model: 只清该候选 (U) 的锁与退避;
+//   - upstream 单独: 清该候选的全部锁;
+//   - kind: 只清某个锁种 (quota / rate / concurrency / breaker / backoff / lowperf);
 //   - 都不给: 清掉所有候选的所有锁与退避。
-//
-// group 单独给没有意义 (不知道哪个上游), 直接拒绝, 不要退化成清全部。
 func (a *App) serveUnlock(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only POST /unlock")
 		return
 	}
 	q := r.URL.Query()
-	up, model, group := q.Get("upstream"), q.Get("model"), q.Get("group")
-	var total int
-	switch {
-	case up == "" && model == "" && group != "":
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "group requires upstream or model")
-		return
-	case up != "" && model == "" && group != "":
-		total = a.forceUnlockGroup(up, group)
-	default:
-		total = a.forceUnlock(up, model, group)
-	}
+	up, model, kind := q.Get("upstream"), q.Get("model"), q.Get("kind")
+	total := a.forceUnlock(up, model, kind)
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"cleared": total})
 }

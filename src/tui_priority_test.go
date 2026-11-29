@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -151,6 +152,90 @@ func upByID(t *testing.T, cfgPath string, id string) map[string]any {
 	return nil
 }
 
+// oldCfgDoc 是设置页编辑器当前仍在读写的老配置形状 (upstreams[] + models[] 带
+// priority / alias)。运行时加载器已改成 v1 (五张表 + groups), 但设置页编辑器与生成器
+// 还没迁移 (设计 §11 第 5 / 6 批), 所以本文件对存盘结果的断言按老形状解析。
+type oldCfgDoc struct {
+	Listen        string     `json:"listen"`
+	LogPath       string     `json:"log_path"`
+	IntervalSec   float64    `json:"interval_sec"`
+	SemWaitSec    float64    `json:"sem_wait_sec"`
+	PerfWindowSec float64    `json:"perf_window_sec"`
+	ProbeEnabled  *bool      `json:"probe_enabled"`
+	Upstreams     []oldUpDoc `json:"upstreams"`
+}
+
+// oldUpDoc 是老形状里的一条上游: 权重在 provider 条目与模型条目上。
+type oldUpDoc struct {
+	ID       string           `json:"id"`
+	Priority int              `json:"priority"`
+	Models   []map[string]any `json:"models"`
+}
+
+// readOldCfg 按老形状解析一份配置文本 (存盘 / 生成器输出)。
+func readOldCfg(t *testing.T, path string) oldCfgDoc {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读配置: %v", err)
+	}
+	var doc oldCfgDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("配置不是合法 JSON: %v", err)
+	}
+	return doc
+}
+
+// oldAliasOrder 按设置页与生成器同一套排序规则 (模型优先级降序 -> provider 优先级降序 ->
+// 上游顺序 -> 模型 id) 展开一份老形状配置的候选链: 用来核对两边口径是否漂移。
+func oldAliasOrder(doc oldCfgDoc) map[string][]string {
+	type item struct {
+		alias          string
+		up, mid        string
+		modelPrio      int
+		provPrio       int
+		upOrder, midOr int
+	}
+	items := make([]item, 0)
+	for ui, up := range doc.Upstreams {
+		for mi, m := range up.Models {
+			id := modelID(m)
+			if id == "" {
+				continue
+			}
+			alias, _ := m["alias"].(string)
+			if alias == "" {
+				alias = id
+			}
+			items = append(items, item{alias, up.ID, id, prioOf(m), up.Priority, ui, mi})
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.modelPrio != b.modelPrio {
+			return a.modelPrio > b.modelPrio
+		}
+		if a.provPrio != b.provPrio {
+			return a.provPrio > b.provPrio
+		}
+		if a.upOrder != b.upOrder {
+			return a.upOrder < b.upOrder
+		}
+		if a.midOr != b.midOr {
+			return a.midOr < b.midOr
+		}
+		return a.mid < b.mid
+	})
+	out := map[string][]string{}
+	for _, it := range items {
+		if it.modelPrio < 0 || it.provPrio < 0 {
+			continue // 负优先级 = 停用, 不进候选
+		}
+		out[it.alias] = append(out[it.alias], it.up+"/"+it.mid)
+	}
+	return out
+}
+
 // 候选顺序 = 模型优先级降序 -> provider 优先级降序 -> 上游顺序 -> 模型 id;
 // 本代理自己 (kind=proxy) 与黑名单里的模型都不该出现在列表里。
 func TestPrioCandidateOrder(t *testing.T) {
@@ -284,23 +369,19 @@ func TestPrioOrderMatchesGenerator(t *testing.T) {
 	if err != nil {
 		t.Skipf("生成器跑不起来 (跳过): %v %s", err, stderr.String())
 	}
-	var generated Config
+	var generated oldCfgDoc
 	if err := json.Unmarshal(out, &generated); err != nil {
 		t.Fatalf("生成器输出不是合法配置: %v", err)
 	}
-	generated.rebuildAliases()
+	want := oldAliasOrder(generated)
 	e := newTuiEditor(cfg)
 	if !e.usable() {
 		t.Fatalf("编辑器装载失败: %v", e.err)
 	}
-	for alias, pairs := range generated.Aliases {
-		want := make([]string, 0, len(pairs))
-		for _, p := range pairs {
-			want = append(want, p[0]+"/"+p[1])
-		}
+	for alias, pairs := range want {
 		got := candIDs(e.candsFor(alias))
-		if strings.Join(got, " ") != strings.Join(want, " ") {
-			t.Errorf("别名 %s 的候选顺序与生成器不一致:\n预览 %v\n生成 %v", alias, got, want)
+		if strings.Join(got, " ") != strings.Join(pairs, " ") {
+			t.Errorf("别名 %s 的候选顺序与生成器不一致:\n预览 %v\n生成 %v", alias, got, pairs)
 		}
 	}
 }
@@ -630,11 +711,10 @@ func TestSettingsRegenerateKeepsDisabledProvider(t *testing.T) {
 	if err != nil {
 		t.Fatalf("生成器跑不起来: %v %s", err, stderr.String())
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("生成器输出不是合法配置: %v", err)
 	}
-	got.rebuildAliases()
 	// 停用的 provider 留在 upstreams, 带负优先级 (权重保留, TUI 可调回)。
 	seenGroup := false
 	for _, u := range got.Upstreams {
@@ -648,15 +728,16 @@ func TestSettingsRegenerateKeepsDisabledProvider(t *testing.T) {
 	if !seenGroup {
 		t.Errorf("停用的 provider 应留在 upstreams: %v", got.Upstreams)
 	}
-	// 重建出的候选表里不该有停用 provider 的候选。
-	for _, pairs := range got.Aliases {
+	// 展开出的候选表里不该有停用 provider 的候选。
+	chain := oldAliasOrder(got)
+	for alias, pairs := range chain {
 		for _, p := range pairs {
-			if p[0] == "group" {
-				t.Errorf("停用 provider 不该出现在候选里: %v", pairs)
+			if strings.HasPrefix(p, "group/") {
+				t.Errorf("停用 provider 不该出现在候选里: %s = %v", alias, pairs)
 			}
 		}
 	}
-	if pairs := got.Aliases["g"]; len(pairs) != 1 || pairs[0][0] != "ustc" {
+	if pairs := chain["g"]; len(pairs) != 1 || !strings.HasPrefix(pairs[0], "ustc/") {
 		t.Errorf("别名 g 应只剩 ustc 候选, 得到 %v", pairs)
 	}
 }
@@ -989,13 +1070,12 @@ func TestSettingsGateSave(t *testing.T) {
 	if _, has := top["aliases"]; has {
 		t.Errorf("顶层 aliases 键已废弃, 写回配置不该再出现")
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	gg := got.gate()
-	if gg.SemWaitMs != before+500 {
-		t.Errorf("配置里的 sem_wait = %d, 期望 %d", gg.SemWaitMs, before+500)
+	if ms := secToMs(got.SemWaitSec); ms != before+500 {
+		t.Errorf("配置里的 sem_wait = %d, 期望 %d", ms, before+500)
 	}
 	if strings.Contains(string(raw), "sk-") || strings.Contains(string(raw), "key\": \"") {
 		t.Errorf("写回配置不该出现密钥: %s", raw)
@@ -1050,14 +1130,13 @@ func TestSettingsSaveRegenerateAndReload(t *testing.T) {
 	if bytes.Contains(sb, []byte("priority")) {
 		t.Errorf("store 不该带权重字段")
 	}
-	// 配置已被重生成: 重建出的候选表里不含停用模型 (无顶层 aliases, 从 alias 重建)。
-	reloaded, err := loadConfigOpt(cfg, true)
-	if err != nil {
-		t.Fatalf("重生成的配置应可加载: %v", err)
-	}
-	for _, pairs := range reloaded.Aliases["deepseek-v4.1-flash"] {
-		if pairs[0] == "ustc" && pairs[1] == "deepseek-flash" {
-			t.Fatalf("停用模型不应再出现在重建出的候选里")
+	// 配置已被重生成: 停用的模型不再出现在 upstreams[].models 里。
+	doc := readOldCfg(t, cfg)
+	for _, up := range doc.Upstreams {
+		for _, m := range up.Models {
+			if up.ID == "ustc" && modelID(m) == "deepseek-flash" {
+				t.Fatalf("停用模型不应再出现在重生成的配置里")
+			}
 		}
 	}
 }
@@ -1099,11 +1178,11 @@ func TestSettingsProbeEditAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("写回非合法 JSON: %v", err)
 	}
-	if got.probeEnabled() {
+	if got.ProbeEnabled == nil || *got.ProbeEnabled {
 		t.Fatal("开关改成关后, 配置 probe_enabled 应为 false")
 	}
 	// 用 = 显式改回开, 再保存。
@@ -1121,11 +1200,11 @@ func TestSettingsProbeEditAndSave(t *testing.T) {
 		t.Fatalf("保存 gate: %v", err)
 	}
 	raw2, _ := os.ReadFile(cfg)
-	var got2 Config
+	got2 := oldCfgDoc{}
 	if err := json.Unmarshal(raw2, &got2); err != nil {
 		t.Fatal(err)
 	}
-	if !got2.probeEnabled() {
+	if got2.ProbeEnabled == nil || !*got2.ProbeEnabled {
 		t.Fatal("= on 保存后配置 probe_enabled 应为 true")
 	}
 }
@@ -1183,12 +1262,12 @@ func TestSettingsGateSaveKeepsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if gg := got.gate(); gg.SemWaitMs != before+500 {
-		t.Errorf("真实配置没更新: sem_wait=%d, 期望 %d", gg.SemWaitMs, before+500)
+	if ms := secToMs(got.SemWaitSec); ms != before+500 {
+		t.Errorf("真实配置没更新: sem_wait=%d, 期望 %d", ms, before+500)
 	}
 }
 
@@ -1280,56 +1359,66 @@ func repoRootForTest(t *testing.T) string {
 	return ""
 }
 
-// settings 页 s 一条龙 (调度参数 + 权重同改) 在软链配置上走完整链路:
-// saveGate + saveWeights + 生成器都必须写真实目标, 软链全程保持不被换成普通文件。
-func TestSettingsSaveRegenerateKeepsSymlink(t *testing.T) {
-	_, real := prioFixture(t)
-	root := repoRootForTest(t)
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("没有 python3")
+// settings 页 s 在 v1 配置上的口径: 只写顶层扁平调度参数 (v1 字段), 权重与实体表由
+// 生成器写, 设置页不往配置文件里写旧形状; 软链配置全程写真实目标, 软链不被替换。
+func TestSettingsSaveGateKeepsSymlinkV1(t *testing.T) {
+	dir := t.TempDir()
+	real := filepath.Join(dir, "tollgate.json")
+	store := filepath.Join(dir, "llm-models.json")
+	if err := os.WriteFile(store, []byte(prioTestStore), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	link := filepath.Join(filepath.Dir(real), "config.link.json")
+	v1 := `{
+	  "listen": "127.0.0.1:8787",
+	  "log_path": "var/requests.jsonl",
+	  "sem_wait_sec": 5,
+	  "providers": {"ustc": {"name": "ustc", "base_url": "https://ustc.invalid/v1",
+	    "headers": {"Authorization": "Bearer ${key}"}}},
+	  "api_keys": {"ustc-key": {"env": "USTC_API_KEY"}},
+	  "models": {"ustc-deepseek-flash": {"name": "deepseek-flash"}},
+	  "upstreams": {"ustc-deepseek-flash": {"provider": "ustc", "key": "ustc-key", "model": "ustc-deepseek-flash"}},
+	  "groups": {"deepseek-flash": ["ustc-deepseek-flash"]}
+	}`
+	if err := os.WriteFile(real, []byte(v1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "config.link.json")
 	if err := os.Symlink(real, link); err != nil {
 		t.Fatalf("建软链: %v", err)
 	}
 	m := newTUIModel(link)
 	m.prio = newTuiEditor(link)
-	m.prio.root = root // 测试里 repoRootFor 定位不到脚本, 显式指到仓库根
 	m.tab = tabSettings
+	e := m.prio
+	if e.v1 == nil {
+		t.Fatalf("v1 配置应解析成功: %q", e.err)
+	}
 	pending := []byte{}
 	send := func(b byte) {
 		if quit := m.handleKey(b, &pending); quit {
 			t.Fatal("不该退出")
 		}
 	}
-	// 调度参数: sem_wait +500 (gate 面板)。
-	before := m.prio.gate.SemWaitMs
+	// 调度参数: sem_wait +500ms (gate 面板)。
+	before := e.gate.SemWaitMs
 	send('g')
-	m.prio.gateSel = 1
+	e.gateSel = 1
 	send('+')
-	// 权重: 选中模型 -1 (模型面板)。
-	send('m')
-	row := m.prio.selected()
-	if row == nil {
-		t.Fatal("模型面板第 0 行应可调权重")
+	if !e.gateDirty {
+		t.Fatal("调度参数改动应标脏")
 	}
-	pid, mid, oldPrio := row.provider, modelID(row.model), prioOf(row.model)
-	send('-')
-	if !m.prio.gateDirty || !m.prio.dirty {
-		t.Fatalf("两处改动都应标脏: gate=%v weight=%v", m.prio.gateDirty, m.prio.dirty)
-	}
+	// 权重: v1 下 +/- 拒绝改动 (候选顺序在 groups 里)。
+	e.dirty = true // 模拟旧编辑器留下的权重脏标记
 	called := false
 	m.reloadFn = func() error { called = true; return nil }
 	send('s')
 	if !called {
 		t.Fatalf("s 保存后应触发热加载")
 	}
-	st, err := os.Lstat(link)
-	if err != nil {
+	if st, err := os.Lstat(link); err != nil {
 		t.Fatal(err)
-	}
-	if st.Mode()&os.ModeSymlink == 0 {
-		t.Fatalf("一条龙保存后软链被替换成了普通文件")
+	} else if st.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("保存后软链被替换成了普通文件")
 	}
 	for _, residue := range []string{link + ".tmp", real + ".tmp"} {
 		if _, err := os.Lstat(residue); !os.IsNotExist(err) {
@@ -1340,35 +1429,28 @@ func TestSettingsSaveRegenerateKeepsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got Config
+	var got struct {
+		SemWaitSec float64                   `json:"sem_wait_sec"`
+		Upstreams  map[string]map[string]any `json:"upstreams"`
+		Groups     map[string][]string       `json:"groups"`
+		Providers  map[string]map[string]any `json:"providers"`
+	}
 	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("真实配置不是合法 JSON: %v", err)
+		t.Fatalf("v1 配置应仍是合法 JSON: %v", err)
 	}
-	if gg := got.gate(); gg.SemWaitMs != before+500 {
-		t.Errorf("真实配置的 sem_wait = %d, 期望 %d", gg.SemWaitMs, before+500)
+	if ms := secToMs(got.SemWaitSec); ms != before+500 {
+		t.Errorf("真实配置的 sem_wait = %d, 期望 %d", ms, before+500)
 	}
-	// 生成器重写后权重还在 (模型仍声明为 -1 = 停用)。
-	var top struct {
-		Upstreams []struct {
-			ID     string           `json:"id"`
-			Models []map[string]any `json:"models"`
-		} `json:"upstreams"`
+	// 实体表原样保留: 设置页不该把 v1 配置改写成旧形状。
+	if len(got.Upstreams) != 1 || len(got.Groups) != 1 || len(got.Providers) != 1 {
+		t.Errorf("v1 实体表被改动: upstreams=%d groups=%d providers=%d",
+			len(got.Upstreams), len(got.Groups), len(got.Providers))
 	}
-	if err := json.Unmarshal(raw, &top); err != nil {
-		t.Fatalf("真实配置不是合法 JSON: %v", err)
+	if _, ok := got.Upstreams["ustc-deepseek-flash"]; !ok {
+		t.Errorf("upstreams 表丢了条目: %v", got.Upstreams)
 	}
-	for _, up := range top.Upstreams {
-		if up.ID != pid {
-			continue
-		}
-		for _, model := range up.Models {
-			if model["id"] != mid {
-				continue
-			}
-			if model["priority"] != float64(oldPrio-1) {
-				t.Errorf("重生成后权重丢失 %s/%s: priority=%#v, 期望 %d", pid, mid, model["priority"], oldPrio-1)
-			}
-		}
+	if !strings.Contains(e.message, "生成器") {
+		t.Errorf("权重改动被拒时应提示由生成器写: %q", e.message)
 	}
 }
 

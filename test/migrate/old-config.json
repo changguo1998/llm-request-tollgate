@@ -1,0 +1,66 @@
+{
+  "listen": "127.0.0.1:18787",
+  "log_path": "var/requests.jsonl",
+  "interval_sec": 0.5,
+  "sem_wait_sec": 5,
+  "queue_wait_sec": 10,
+  "concurrency_lock_sec": 3600,
+  "quota_lock_sec": 600,
+  "breaker_lock_sec": 300,
+  "perf_window_sec": 300,
+  "lowperf_peak_max": 5,
+  "lowperf_avg_max": 1,
+  "lowperf_rel_max": 0.2,
+  "lowperf_ttfb_max_sec": 30,
+  "lowperf_lock_sec": 300,
+  "lowperf_exempt": ["kimi-k3.1-pro"],
+  "abort_timeout_sec": 60,
+  "retry_backoff_sec": [10, 20, 30],
+  "sticky_ttl_sec": 300,
+  "probe_enabled": true,
+  "upstreams": [
+    {
+      "id": "ustc",
+      "base_url": "https://ustc.example/v1",
+      "auth_header": "Authorization",
+      "key_env": "TOLLGATE_USTC_KEY",
+      "models": [
+        {"id": "deepseek-v4-flash", "alias": "deepseek-flash", "priority": 10, "billing": "ustc-main"},
+        {"id": "deepseek-v4", "alias": "deepseek-flash", "priority": 0, "billing": "ustc-main"},
+        {"id": "glm-5.3", "alias": "glm", "priority": 5},
+        {
+          "id": "kimi-k3.1-pro", "alias": "kimi", "priority": 0, "reasoning": true,
+          "context_window": 200000, "thinking_level_map": {"high": "high"}
+        },
+        {"id": "disabled-model", "alias": "glm", "priority": -1}
+      ],
+      "errors": {
+        "quota": [{"status": [400, 402, 429], "contains": ["insufficient_quota"]}],
+        "concurrency": [{"status": [429], "contains": ["concurrent limit"]}]
+      }
+    },
+    {
+      "id": "arkcp",
+      "base_url": "https://ark.example/v1",
+      "auth_header": "api-key",
+      "key_env": "TOLLGATE_ARK_KEY",
+      "include_usage": false,
+      "priority": 5,
+      "headers": {"X-Region": "cn"},
+      "models": [
+        {"id": "deepseek-v4-1-flash-economy", "alias": "deepseek-flash", "priority": 1, "billing": "ark-main"}
+      ]
+    },
+    {
+      "id": "old-dead",
+      "base_url": "https://dead.example/v1",
+      "auth_header": "Authorization",
+      "key_env": "TOLLGATE_DEAD_KEY",
+      "priority": -1,
+      "models": [
+        {"id": "legacy-model", "alias": "legacy", "priority": 0}
+      ]
+    }
+  ],
+  "groups": {"worker": ["deepseek-flash", "glm"]}
+}

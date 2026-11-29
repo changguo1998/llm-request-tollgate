@@ -213,16 +213,46 @@ func parseSec(text string) (int, error) {
 }
 
 // loadGate 读配置文件 (扁平顶层键, 时间为秒); 内部转为毫秒的 GateCfg 显示用。
+// 只解析门控与开关字段: 设置页不关心实体表, 而实体表在 v1 里换了形状 —— 整份
+// 反序列化进 Config 会因为旧形状的 upstreams 直接失败, 连带读不到门控参数。
 func (e *tuiEditor) loadGate() {
 	b, err := os.ReadFile(e.config)
 	if err != nil {
 		e.gateErr = err.Error()
 		return
 	}
-	var c Config
-	if err := json.Unmarshal(b, &c); err != nil {
+	var flat struct {
+		IntervalSec        float64   `json:"interval_sec"`
+		SemWaitSec         float64   `json:"sem_wait_sec"`
+		QueueWaitSec       float64   `json:"queue_wait_sec"`
+		ConcurrencyLockSec float64   `json:"concurrency_lock_sec"`
+		QuotaLockSec       float64   `json:"quota_lock_sec"`
+		BreakerLockSec     float64   `json:"breaker_lock_sec"`
+		RateLockSec        float64   `json:"rate_lock_sec"`
+		PerfWindowSec      float64   `json:"perf_window_sec"`
+		LowPerfPeakMax     int       `json:"lowperf_peak_max"`
+		LowPerfAvgMax      int       `json:"lowperf_avg_max"`
+		LowPerfRelMax      float64   `json:"lowperf_rel_max"`
+		LowPerfTtfbMaxSec  float64   `json:"lowperf_ttfb_max_sec"`
+		LowPerfLockSec     float64   `json:"lowperf_lock_sec"`
+		AbortTimeoutSec    *float64  `json:"abort_timeout_sec"`
+		RetryBackoffSec    []float64 `json:"retry_backoff_sec"`
+		StickyTtlSec       float64   `json:"sticky_ttl_sec"`
+		ProbeEnabled       *bool     `json:"probe_enabled"`
+	}
+	if err := json.Unmarshal(b, &flat); err != nil {
 		e.gateErr = err.Error()
 		return
+	}
+	c := Config{
+		IntervalSec: flat.IntervalSec, SemWaitSec: flat.SemWaitSec, QueueWaitSec: flat.QueueWaitSec,
+		ConcurrencyLockSec: flat.ConcurrencyLockSec, QuotaLockSec: flat.QuotaLockSec,
+		BreakerLockSec: flat.BreakerLockSec, RateLockSec: flat.RateLockSec,
+		PerfWindowSec: flat.PerfWindowSec, LowPerfPeakMax: flat.LowPerfPeakMax,
+		LowPerfAvgMax: flat.LowPerfAvgMax, LowPerfRelMax: flat.LowPerfRelMax,
+		LowPerfTtfbMaxSec: flat.LowPerfTtfbMaxSec, LowPerfLockSec: flat.LowPerfLockSec,
+		AbortTimeoutSec: flat.AbortTimeoutSec, RetryBackoffSec: flat.RetryBackoffSec,
+		StickyTtlSec: flat.StickyTtlSec, ProbeEnabled: flat.ProbeEnabled,
 	}
 	e.gate = normGate(c.gate())
 	e.probeOn = c.probeEnabled() // 未写缺省开; 显式 false 为关
@@ -527,6 +557,24 @@ func (m *tuiModel) saveSettings() {
 	gateChanged := e.gateDirty
 	if !weightChanged && !gateChanged {
 		return // 没有改动, 无事可做
+	}
+	// v1 配置: 只写顶层扁平调度参数 (它们是 v1 的字段); 权重与实体表由生成器写 (§9),
+	// 设置页不往配置文件里写旧形状的 upstreams / aliases, 免得把运行中的配置写成加载不了
+	// 的样子。
+	if e.v1 != nil {
+		if !gateChanged {
+			e.notice("v1 配置: 权重与实体表由生成器写, 设置页只读")
+			return
+		}
+		if err := e.saveGate(); err != nil {
+			e.fail("调度参数保存失败: " + err.Error())
+			return
+		}
+		m.prioHup()
+		if weightChanged {
+			e.notice("v1 配置: 权重与实体表由生成器写, 本次只保存了调度参数")
+		}
+		return
 	}
 	if gateChanged {
 		if err := e.saveGate(); err != nil {

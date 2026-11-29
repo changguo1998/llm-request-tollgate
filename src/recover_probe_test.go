@@ -56,22 +56,21 @@ func (f *fakeProbeUp) firstPath() (string, bool) {
 	return f.paths[0], true
 }
 
+// recoverCfg 造一个指向假上游、开启了恢复探测的单候选配置 (逻辑名 m1 -> u1/real-1)。
+func recoverCfg(t *testing.T, srvURL string, on bool) *Config {
+	t.Helper()
+	cfg := testConfig(t, srvURL)
+	cfg.ProbeEnabled = &on
+	return cfg
+}
+
 // recoverApp 起一个指向假上游、开启了恢复探测的单候选 App。
 func recoverApp(t *testing.T, status int) (*App, *fakeProbeUp, *httptest.Server) {
 	t.Helper()
 	up := &fakeProbeUp{status: status}
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close)
-	on := true
-	cfg := &Config{
-		ProbeEnabled: &on,
-		Upstreams: []UpstreamCfg{{
-			ID: "u1", BaseURL: srv.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true,
-			Models: []ModelCfg{{ID: "real-1"}},
-		}},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	}
-	app := appWithGate(t, cfg, GateCfg{})
+	app := appWithGate(t, recoverCfg(t, srv.URL, true), GateCfg{})
 	return app, up, srv
 }
 
@@ -91,12 +90,12 @@ func waitUp(t *testing.T, up *fakeProbeUp, n int) {
 // --- 门控单元: 恢复态语义 ---
 
 func TestRecoverProbeableCategories(t *testing.T) {
-	for _, r := range []string{"quota", "breaker", "lowperf"} {
+	for _, r := range []string{lockQuota, lockRate, lockBreaker, lowPerfReason} {
 		if !recoverProbeable(r) {
 			t.Fatalf("%s 应可恢复探测", r)
 		}
 	}
-	for _, r := range []string{"concurrency", ""} {
+	for _, r := range []string{lockConcurrency, lockBackoff, ""} {
 		if recoverProbeable(r) {
 			t.Fatalf("%q 不应可恢复探测", r)
 		}
@@ -104,60 +103,57 @@ func TestRecoverProbeableCategories(t *testing.T) {
 }
 
 func TestRecoveryLockedSemantics(t *testing.T) {
-	c := newCand("u1")
+	c := newTestCand()
 	c.recoverProbe = true
-	c.lockModel("m1", "breaker", time.Minute, "")
-	if locked, _, _ := c.locked("m1", ""); !locked {
+	c.lockKind(lockBreaker, lockBreaker, time.Minute, "")
+	if locked, _, _ := c.locked(); !locked {
 		t.Fatal("活跃锁应锁定")
 	}
 	// 到期但仍处恢复态: 仍锁定; 关闭探测则到期即放行。
 	c.mu.Lock()
-	g := c.gate("m1")
-	g.lock = lockState{reason: "breaker", until: time.Now().Add(-time.Second), recover: true}
+	c.locks[lockBreaker] = lockState{reason: lockBreaker, until: time.Now().Add(-time.Second), recover: true}
 	c.mu.Unlock()
-	if locked, _, _ := c.locked("m1", ""); !locked {
+	if locked, _, _ := c.locked(); !locked {
 		t.Fatal("恢复态应仍锁定")
 	}
 	c.recoverProbe = false
 	c.denyRecovery() // 关闭探测 = 清掉恢复态 (热加载路径)
-	if locked, _, _ := c.locked("m1", ""); locked {
+	if locked, _, _ := c.locked(); locked {
 		t.Fatal("关闭探测时到期锁应放行")
 	}
 }
 
 func TestRecoveryClaimDedupAndSettle(t *testing.T) {
-	c := newCand("u1")
+	c := newTestCand()
 	c.recoverProbe = true
-	c.lockModel("m1", "breaker", time.Minute, "")
+	c.lockKind(lockBreaker, lockBreaker, time.Minute, "")
 	c.mu.Lock()
-	g := c.gate("m1")
-	g.lock = lockState{reason: "breaker", until: time.Now().Add(-time.Second)}
+	c.locks[lockBreaker] = lockState{reason: lockBreaker, until: time.Now().Add(-time.Second)}
 	c.mu.Unlock()
 
-	r, claimed := c.beginRecovery("m1", "")
+	r, claimed := c.beginRecovery()
 	if !claimed {
 		t.Fatal("到期可探测锁应能认领")
 	}
-	if _, again := c.beginRecovery("m1", ""); again {
+	if _, again := c.beginRecovery(); again {
 		t.Fatal("已在探时不应重复认领")
 	}
 	// 通过解锁
 	c.settleRecovery(r, true, GateCfg{})
-	if locked, _, _ := c.locked("m1", ""); locked {
+	if locked, _, _ := c.locked(); locked {
 		t.Fatal("探测通过后应解锁")
 	}
 }
 
 func TestRecoveryFailRelocks(t *testing.T) {
-	c := newCand("u1")
+	c := newTestCand()
 	c.recoverProbe = true
-	c.lockModel("m1", "breaker", time.Minute, "")
+	c.lockKind(lockBreaker, lockBreaker, time.Minute, "")
 	c.mu.Lock()
-	g := c.gate("m1")
-	g.lock = lockState{reason: "breaker", until: time.Now().Add(-time.Second)}
+	c.locks[lockBreaker] = lockState{reason: lockBreaker, until: time.Now().Add(-time.Second)}
 	c.mu.Unlock()
 
-	r, claimed := c.beginRecovery("m1", "")
+	r, claimed := c.beginRecovery()
 	if !claimed {
 		t.Fatal("应能认领")
 	}
@@ -165,36 +161,52 @@ func TestRecoveryFailRelocks(t *testing.T) {
 	if !until.After(time.Now()) {
 		t.Fatal("失败后应重锁到未来")
 	}
-	locked, left, reason := c.locked("m1", "")
-	if !locked || reason != "breaker" || left <= 4*time.Second {
+	locked, left, reason := c.locked()
+	if !locked || reason != lockBreaker || left <= 4*time.Second {
 		t.Fatalf("失败后应按原锁时长重锁: locked=%v reason=%s", locked, reason)
 	}
 	// 重锁后不再进恢复态 (recover 已清)
-	if _, again := c.beginRecovery("m1", ""); again {
+	if _, again := c.beginRecovery(); again {
 		t.Fatal("重锁(未到期)不应进入恢复")
 	}
 }
 
+// 组锁: 触发成员认领探测, 结算后同组其它成员跟随结果一起解锁 (整组同生共死)。
 func TestRecoveryGroupLockSemantics(t *testing.T) {
-	c := newCand("u1")
-	c.recoverProbe = true
-	c.lockGroup("g1", "quota", time.Minute, "")
-	c.mu.Lock()
-	c.groupLocks["g1"] = lockState{reason: "quota", until: time.Now().Add(-time.Second)}
-	c.mu.Unlock()
-	if locked, _, reason := c.locked("m1", "g1"); !locked || reason != "quota" {
-		t.Fatalf("到期组锁在探测开启时应仍锁定 (locked=%v reason=%s)", locked, reason)
+	cfg := testConfig(t, "http://127.0.0.1:1/v1")
+	addTestUp(t, cfg, "u2", "p1", "k1", "m2", "http://127.0.0.1:1/v1", "real-2")
+	cfg.Groups = map[string][]string{"m1": {"u1", "u2"}}
+	cfg.Locks = map[string][][]string{"quota": {{"p1(k1)/*"}}}
+	on := true
+	cfg.ProbeEnabled = &on
+	app := appWithGate(t, cfg, GateCfg{})
+	c1, c2 := app.cands["u1"], app.cands["u2"]
+	app.addLock(c1, lockQuota, time.Minute, "")
+	if locked, _, reason := c1.locked(); !locked || reason != lockQuota {
+		t.Fatalf("触发成员该在额度锁内: locked=%v reason=%s", locked, reason)
 	}
-	r, claimed := c.beginRecovery("m1", "g1")
-	if !claimed || r.isModel {
-		t.Fatalf("组锁应认领且 isModel=false (claimed=%v)", claimed)
+	if locked, _, reason := c2.locked(); !locked || reason != lockQuota {
+		t.Fatalf("组内其它成员该同时被锁: locked=%v reason=%s", locked, reason)
 	}
-	if _, again := c.beginRecovery("m1", "g1"); again {
+	// 把触发成员的锁置为已到期 (待恢复), 认领一笔探测并用成功结算。
+	c1.mu.Lock()
+	l := c1.locks[lockQuota]
+	l.until, l.recover = time.Now().Add(-time.Second), true
+	c1.locks[lockQuota] = l
+	c1.mu.Unlock()
+	r, claimed := c1.beginRecovery()
+	if !claimed || r.kind != lockQuota {
+		t.Fatalf("组锁应认领且锁种为 quota (claimed=%v kind=%s)", claimed, r.kind)
+	}
+	if _, again := c1.beginRecovery(); again {
 		t.Fatal("组锁探测不应重复")
 	}
-	c.settleRecovery(r, true, GateCfg{})
-	if locked, _, _ := c.locked("m9", "g1"); locked {
-		t.Fatal("组锁通过后整组解锁")
+	app.settleAndFollow(c1, r, true, app.gateSnap())
+	if locked, _, _ := c1.locked(); locked {
+		t.Fatal("组锁通过后触发成员应解锁")
+	}
+	if locked, _, _ := c2.locked(); locked {
+		t.Fatal("组锁通过后整组应一起解锁")
 	}
 }
 
@@ -202,23 +214,23 @@ func TestRecoveryGroupLockSemantics(t *testing.T) {
 
 func TestRecoveryTimerProbeUnlocks(t *testing.T) {
 	app, up, _ := recoverApp(t, http.StatusOK)
-	app.addLockModel(app.cands["u1"], "real-1", "breaker", 150*time.Millisecond, "")
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
 	waitUp(t, up, 1)
 	body, ok := up.first()
 	if !ok || !strings.Contains(body, `"real-1"`) {
-		t.Fatalf("探测应带真实模型 id: %s (ok=%v)", body, ok)
+		t.Fatalf("探测应带真实模型名: %s (ok=%v)", body, ok)
 	}
-	if locked, _, _ := app.cands["u1"].locked("real-1", ""); locked {
+	if locked, _, _ := app.cands["u1"].locked(); locked {
 		t.Fatal("探测通过后应解锁")
 	}
 }
 
 func TestRecoveryTimerProbeFailRelocks(t *testing.T) {
 	app, up, _ := recoverApp(t, http.StatusTooManyRequests)
-	app.addLockModel(app.cands["u1"], "real-1", "breaker", 150*time.Millisecond, "")
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
 	waitUp(t, up, 1)
-	locked, left, reason := app.cands["u1"].locked("real-1", "")
-	if !locked || reason != "breaker" || left <= 0 {
+	locked, left, reason := app.cands["u1"].locked()
+	if !locked || reason != lockBreaker || left <= 0 {
 		t.Fatalf("探测失败后应重锁: locked=%v reason=%s left=%v", locked, reason, left)
 	}
 }
@@ -238,7 +250,7 @@ func TestRecoveryProbeFollowsLockPath(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			app, up, _ := recoverApp(t, http.StatusOK)
-			app.addLockModel(app.cands["u1"], "real-1", "breaker", 150*time.Millisecond, tc.path)
+			app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, tc.path)
 			waitUp(t, up, 1)
 			body, _ := up.first()
 			if !strings.Contains(body, tc.bodyWant) || strings.Contains(body, tc.bodyMiss) {
@@ -248,7 +260,7 @@ func TestRecoveryProbeFollowsLockPath(t *testing.T) {
 			if got != tc.url {
 				t.Fatalf("探测应走 %s, 实际 %s", tc.url, got)
 			}
-			if locked, _, _ := app.cands["u1"].locked("real-1", ""); locked {
+			if locked, _, _ := app.cands["u1"].locked(); locked {
 				t.Fatal("探测通过后应解锁")
 			}
 		})
@@ -260,27 +272,31 @@ func TestRecoveryProbePathPersistsAcrossRestart(t *testing.T) {
 	up := &fakeProbeUp{status: http.StatusOK}
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close)
-	on := true
-	cfg := &Config{
-		ProbeEnabled: &on,
-		Upstreams: []UpstreamCfg{{
-			ID: "u1", BaseURL: srv.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true,
-			Models: []ModelCfg{{ID: "real-1"}},
-		}},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	}
+	cfg := recoverCfg(t, srv.URL, true)
 	cfg.LogPath = filepath.Join(t.TempDir(), "requests.jsonl")
+	prepareTest(t, cfg)
 	first, err := newApp(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if first.logW != nil {
+			first.logW.Close()
+		}
+	})
 	// responses 路径上的失败触发锁 (带 path 落盘)。
-	first.addLockModel(first.cands["u1"], "real-1", "breaker", 150*time.Millisecond, upstreamPathResponses)
+	first.addLock(first.cands["u1"], lockBreaker, 150*time.Millisecond, upstreamPathResponses)
 
 	// 重启: 同一 gatePath, 新 App 恢复锁后按落盘的路径探测。
-	if _, err := newApp(cfg); err != nil {
+	second, err := newApp(cfg)
+	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		if second.logW != nil {
+			second.logW.Close()
+		}
+	})
 	// 两个 App 的探测都走 /responses (先到先记), 断言不受先后影响。
 	waitUp(t, up, 1)
 	body, _ := up.first()
@@ -297,22 +313,13 @@ func TestRecoveryDisabledNoProbe(t *testing.T) {
 	up := &fakeProbeUp{status: http.StatusOK}
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close)
-	off := false
-	cfg := &Config{
-		ProbeEnabled: &off,
-		Upstreams: []UpstreamCfg{{
-			ID: "u1", BaseURL: srv.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true,
-			Models: []ModelCfg{{ID: "real-1"}},
-		}},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	}
-	app := appWithGate(t, cfg, GateCfg{})
-	app.addLockModel(app.cands["u1"], "real-1", "breaker", 150*time.Millisecond, "")
+	app := appWithGate(t, recoverCfg(t, srv.URL, false), GateCfg{})
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
 	time.Sleep(400 * time.Millisecond)
 	if up.count() != 0 {
 		t.Fatalf("关闭探测时不应发探测, 收到 %d", up.count())
 	}
-	if locked, _, _ := app.cands["u1"].locked("real-1", ""); locked {
+	if locked, _, _ := app.cands["u1"].locked(); locked {
 		t.Fatal("关闭探测时到期锁应放行")
 	}
 }
@@ -366,7 +373,7 @@ func waitUnlocked(t *testing.T, c *cand, label string) {
 	t.Helper()
 	deadline := time.Now().Add(2 * time.Second)
 	for {
-		if locked, _, _ := c.locked("real-1", ""); !locked {
+		if locked, _, _ := c.locked(); !locked {
 			return
 		}
 		if time.Now().After(deadline) {
@@ -382,22 +389,13 @@ func TestRecoveryLowperfProbeTTFBGate(t *testing.T) {
 	up := &slowCountUp{status: http.StatusOK, delay: 200 * time.Millisecond}
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close)
-	on := true
-	cfg := &Config{
-		ProbeEnabled: &on,
-		Upstreams: []UpstreamCfg{{
-			ID: "u1", BaseURL: srv.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true,
-			Models: []ModelCfg{{ID: "real-1"}},
-		}},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	}
 	// 探测 TTFB 门槛 100ms, 探测慢 200ms; 重锁时长调小, 让第二次探测快点来。
-	app := appWithGate(t, cfg, GateCfg{LowPerfTtfbMaxMs: 100, LowPerfLockMs: 150})
-	app.addLockModel(app.cands["u1"], "real-1", lowPerfReason, 150*time.Millisecond, "")
+	app := appWithGate(t, recoverCfg(t, srv.URL, true), GateCfg{LowPerfTtfbMaxMs: 100, LowPerfLockMs: 150})
+	app.addLock(app.cands["u1"], lockLowPerf, 150*time.Millisecond, "")
 
 	// 第一轮探测: 200 但 TTFB 超限 -> 保持锁住。
 	waitHits(t, up, 1)
-	if locked, _, reason := app.cands["u1"].locked("real-1", ""); !locked || reason != lowPerfReason {
+	if locked, _, reason := app.cands["u1"].locked(); !locked || reason != lowPerfReason {
 		t.Fatalf("探测 TTFB 超限后应保持低性能锁: locked=%v reason=%s", locked, reason)
 	}
 
@@ -412,17 +410,8 @@ func TestRecoveryBreakerProbeIgnoresTTFBGate(t *testing.T) {
 	up := &slowCountUp{status: http.StatusOK, delay: 200 * time.Millisecond}
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close)
-	on := true
-	cfg := &Config{
-		ProbeEnabled: &on,
-		Upstreams: []UpstreamCfg{{
-			ID: "u1", BaseURL: srv.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true,
-			Models: []ModelCfg{{ID: "real-1"}},
-		}},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	}
-	app := appWithGate(t, cfg, GateCfg{LowPerfTtfbMaxMs: 100, BreakerLockMs: 150})
-	app.addLockModel(app.cands["u1"], "real-1", "breaker", 150*time.Millisecond, "")
+	app := appWithGate(t, recoverCfg(t, srv.URL, true), GateCfg{LowPerfTtfbMaxMs: 100, BreakerLockMs: 150})
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
 	waitHits(t, up, 1)
 	waitUnlocked(t, app.cands["u1"], "熔断锁 200 即解锁 (不看 TTFB)")
 }
@@ -434,11 +423,10 @@ func TestRequestHitsRecoveryKicksProbeButSkips(t *testing.T) {
 	proxy := httptest.NewServer(app)
 	t.Cleanup(proxy.Close)
 
-	// 把 real-1 手工置为恢复中 (仍锁定, 待探测通过)。
+	// 把 u1 手工置为恢复中 (仍锁定, 待探测通过)。
 	c := app.cands["u1"]
 	c.mu.Lock()
-	g := c.gate("real-1")
-	g.lock = lockState{reason: "breaker", until: time.Now().Add(-time.Minute), recover: true}
+	c.locks[lockBreaker] = lockState{reason: lockBreaker, until: time.Now().Add(-time.Minute), recover: true}
 	c.mu.Unlock()
 
 	code, _ := postJSON(t, proxy.URL+"/v1/chat/completions",
@@ -446,7 +434,7 @@ func TestRequestHitsRecoveryKicksProbeButSkips(t *testing.T) {
 	if code != http.StatusTooManyRequests {
 		t.Fatalf("命中恢复态的真实请求应按锁定回 429, 得到 %d", code)
 	}
-	// 请求本身不消费模型: 它只触发了一笔探测 (不带用户真实内容)。
+	// 请求本身不消费候选: 它只触发了一笔探测 (不带用户真实内容)。
 	waitUp(t, up, 1)
 	body, _ := up.first()
 	if strings.Contains(body, `"hi"`) {

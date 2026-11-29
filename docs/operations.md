@@ -1,7 +1,7 @@
 # llm-request-tollgate 部署与运维
 
 部署、日常操作、升级、备份与排障的操作手册. 接口语义见 [api.md](api.md), 设计见
-[design.md](design.md), 配置结构见 [README](../README.md) §配置.
+[design.md](design.md), 配置结构见 [design-config-v1.md](design-config-v1.md).
 
 ## 1. 快速上手
 
@@ -47,8 +47,11 @@ install 脚本做四件事: 把 `deploy/tollgate.service` 模板里的 `__ROOT__
 
 ## 3. 密钥管理
 
-原则: 真 key 只存在于进程环境变量 (`key_env`), 不落任何盘; 服务不读配置文件里的明文
-key (`key` 字段仅在临时/测试配置里用).
+原则: 真 key 只存在于进程环境变量, 不落任何盘. 配置里只写变量名:
+`api_keys[<供应商>-key].env` 是环境变量名, 代理启动与热加载时各读一次. 认证头写
+`providers[<供应商>].headers`, 值是模板 (`${key}` 在选定 key 之后替换成真值), 常见写法
+`"Authorization": "Bearer ${key}"`; 一个 provider 可以写多个头, 不写带 `${key}` 的头
+就不注入凭据.
 
 ### 3.1 systemd 服务怎么拿到密钥
 
@@ -88,7 +91,7 @@ systemctl --user import-environment USTC_API_KEY GROUP_API_KEY ARKCP_API_KEY ARK
 ps -o cmd= -p "$(systemctl --user show -p MainPID --value tollgate.service)"
 ```
 
-`-check` 会校验 `key_env` 对应环境变量是否存在 (缺了报错), 可用来尽早发现加载问题.
+`-check` 会校验 `api_keys[].env` 对应的环境变量是否存在 (缺了报错), 可用来尽早发现加载问题.
 
 ## 4. 日常操作
 
@@ -101,23 +104,24 @@ ps -o cmd= -p "$(systemctl --user show -p MainPID --value tollgate.service)"
 | `logs` | `journalctl -f` 跟看服务日志 (Ctrl-C 退出) |
 | `restart` | 重启 (改代码重建后用它) |
 | `stop` / `start` | 停止 / 启动 |
-| `hup` | `SIGHUP`, 热加载配置 (别名 / 上游 / gate), 不用重启 |
+| `hup` | `SIGHUP`, 热加载配置 (五张实体表 / `groups` / `locks` / 顶层参数), 不用重启 |
 | `uninstall` | 停止并删除服务 |
 
 ### 4.1 热加载 (SIGHUP)
 
-`config.local.json` 改别名 / 组 (`groups`) / 上游 / `gate` 参数后
-`./deploy/tollgate.sh hup` 即可, 不
-重启. 热加载时调度状态按上游 id 保留: 队列里排着的请求、爬到的并发上限、退避与锁都不
-清. 组展开 (成员候选链拼接) 在热加载时一并重算; 组名与逻辑名重名、组成员不是已注册
-逻辑名会在热加载时报错拒绝应用, 服务继续用旧配置.
+`config.local.json` 改五张实体表 (`providers` / `api_keys` / `models` / `upstreams`) /
+`groups` / `locks` / 顶层扁平参数后 `./deploy/tollgate.sh hup` 即可, 不用重启. 热加载时
+调度状态按身份保留: 队列里排着的请求、探到的并发上限 (按 `(provider, key)`)、退避与锁
+(按 `upstreams` 键) 都不清. 候选链 (`groups` 加自动补组) 与锁组展开在热加载时一并重算;
+引用不存在的 `upstreams` 键、锁组展开后零匹配、自动补组与显式组撞名都会在热加载时报错
+拒绝应用, 服务继续用旧配置.
 
 注意: `connect_sec` / `response_header_sec` / `stream_idle_sec` 三项超时同样随 `SIGHUP` 热加载:
 connect 与 stream_idle 取每次建连 / 读写时的当前值, response_header 从下一笔请求起生效;
 已建立的连接保留各自的 stream_idle. `probe_enabled` (锁恢复探测开关) 也随 SIGHUP 生效.
 只有 `listen` / `log_path` 要重启.
 
-锁恢复探测: 额度 / 熔断 / 低性能锁到期后, 代理先发一笔内置最小请求 (`max_tokens=1`)
+锁恢复探测: 额度 / 频率 / 熔断 / 低性能锁到期后, 代理先发一笔内置最小请求 (`max_tokens=1`)
 验可达性, 探测通过才解锁, 失败按原锁时长重新加锁并等待下次再探; 探测沿用触发锁的那笔
 请求的接口 (走 `chat/completions` 或 `/responses` 各自的最小请求体), 只回聊天接口的上游
 不再会被 404 误判。探测在锁到期时自动触发, 命中恢复态的真实请求也会补触发, 但请求本身
@@ -126,12 +130,14 @@ connect 与 stream_idle 取每次建连 / 读写时的当前值, response_header
 该阈值视为探测失败继续锁; 且低性能锁每次解锁后一个观察窗口内再次触发时, 锁持时长翻倍
 (基础 ×2/×4/×8 封顶), 免得「放行一笔又锁上」的周期抖动.
 
-额度锁与熔断锁的时长另有来源: 上游错误响应 (响应体 / 响应头) 若带恢复 / 重置时间
-(如 ustc 的 `Limit resets at`、方舟的 `It will reset at`, 或 `Reset_at` /
-`x-ratelimit-reset` / `Retry-After` 头), 额度锁按重置时刻设倒计时 (封顶 7 天);
-通用兜底类 (如 503 并发限制) 的熔断锁同样优先按解析出的恢复时间 (如 `Retry-After`)
-设时长。都解析不到才用固定 `quota_lock_sec` / `breaker_lock_sec`。锁剩余看
-`var/gate-state.json` 的到期时刻.
+额度 / 频率 / 熔断三类锁的时长另有来源: 上游错误响应 (响应体 / 响应头) 若带恢复 / 重置
+时间 (如 ustc 的 `Limit resets at`、方舟的 `It will reset at`, 或 `Reset_at` /
+`x-ratelimit-reset` / `Retry-After` 头), 对应锁按重置时刻设倒计时 (封顶 7 天); 通用兜底
+类 (如 503 并发限制) 的熔断锁同样优先按解析出的恢复时间 (如 `Retry-After`) 设时长. 都
+解析不到才用固定 `quota_lock_sec` / `rate_lock_sec` / `breaker_lock_sec`. 锁剩余看
+`var/gate-state-2.json` 的 `locks` 数组 (每条带锁种 `kind`、成员 `upstream`、触发成员
+`trigger` 与到期时刻 `until_unix_ms`; 组锁展开后成员各一条, 另带组的原始写法
+`patterns`), 结构见 §7.2.
 
 ## 5. 升级 / 回滚
 
@@ -140,10 +146,20 @@ connect 与 stream_idle 取每次建连 / 读写时的当前值, response_header
 ```bash
 git pull                    # 或手动更新到目标版本
 make build                  # 源码在 src/, 二进制产出到根目录
+# 1.0.0 之前的配置是旧格式 (upstreams 列表 + priority / alias / billing), v1 运行时不读,
+# 先一次性迁移 (不迁移直接启动会报错退出):
+./llm-request-tollgate -migrate-config config.local.json -out config.v1.json -migrate-log var
+./llm-request-tollgate -check -config config.v1.json
 ./deploy/tollgate.sh restart   # 二进制被替换不会自动重启, 需手动 restart
 ```
 
-重启后并发上限从 1 重新爬 (不落盘), 定时锁与低性能历史样本从 `var/gate-state.json` 恢复.
+迁移工具打印五张表各多少条与被丢弃项, 产物先过同一套校验再落盘 (不通过就不写文件); 旧的
+`priority` / `alias` / `billing` 换算成 `groups` 的链序与 `locks.quota` 的组, 旧 `key_env`
+换算成 `api_keys[].env`. 报告核对无误后用 `config.v1.json` 替掉配置 (或改软链), 再把
+`requests*.jsonl.v1` 替换原日志.
+
+重启后并发上限从 `var/gate-state-2.json` 的 `caps` 恢复 (没有落盘值用
+`api_keys[].concurrency` 声明值, 都没写用 1), 定时锁与低性能历史样本也从它恢复.
 
 ### 5.2 回滚
 
@@ -156,96 +172,110 @@ cp llm-request-tollgate llm-request-tollgate.bak
 mv llm-request-tollgate.bak llm-request-tollgate && ./deploy/tollgate.sh restart
 ```
 
-配置向后兼容; 锁状态文件跨版本以时间戳为准, 通常无需清理.
+配置不向后兼容: 回滚到 1.0.0 之前的二进制要同时换回旧格式配置. 状态文件两版不同名也不同
+结构 (旧 `gate-state.json`, v1 `gate-state-2.json`), 旧版本读不到自己的状态文件就从锁与
+并发上限重新开始, 不需要清理.
 
-## 6. 配置生成与权重
+## 6. 配置生成
 
-### 6.1 由 fff 模型列表生成配置
+### 6.1 由模型列表生成配置
 
-本机版 `scripts/gen_tollgate_config.py` (在 dotfiles, 不进公开仓库) 读
-`~/fff/config/llm-models.json` (provider -> baseUrl/models, 模型条目只带模型参数
-contextWindow / maxTokens / thinkingLevelMap / reasoning 等) 与黑名单
-`llm-models-droplist.json`; 权重从现有 `config.local.json` (即 `~/fff/config/tollgate.json`)
-的 `upstreams` / `upstreams[].models` 读 (provider 与模型的 `priority`, 模型的 `alias` /
-`billing`; 旧名 `group` / `billing_group` 读取时兼容), 重生成 `upstreams` 写回.
-本脚本只写配置, 不碰 store; 代理自身的 `tg` (kind=proxy) 目录条目由 `scripts/upsert_tollgate_provider.py` 维护 (fff 更新过 store 后跑一次, 让 agent 从 store 指向本代理).
-该脚本分两步: 先把 contextWindow 归到档位 (16K/32K/64K/128K/200K/256K/512K/1M/2M, 取最近档, 写入用档位统一值), 再校验它与其余三项参数完全一致 (缺失也算不一致), 同时校验组的成员与嵌套 (组名不得与逻辑名重名, 成员必须是已注册逻辑名, 禁止嵌套组); 有问题就逐条列出并退出 1, store 不动; 全部通过后才写入.
-公开仓库另有同规则的示例版 `scripts/upsert_tollgate_provider.example.py` (读同目录的 `tg-store.example.json` + `tg-config.example.json`, 把条目打印到 stdout, 不写文件).
-公开仓库提供不依赖 fff 的示例: `scripts/gen_tollgate_config.example.py` +
-模型列表示例 `scripts/llm-models.example.json` (权重可用 `--cfg` 从现有配置继承). 要点:
+生成器 `scripts/gen_tollgate_config.example.py` 读模型列表 (格式见同目录
+`scripts/llm-models.example.json`: provider -> baseUrl / apiKey 占位符 / models), 输出 v1 的
+五张实体表 `providers` / `api_keys` / `models` / `upstreams` / `groups`. 代理自己在 fff
+store 里的目录条目另由 `scripts/upsert_tollgate_provider.example.py` 维护 (store 更新后跑
+一次, 让 agent 从 store 指向本代理). 要点:
 
-- 逻辑名取上游 models 条目里的 `alias`, 没有就是模型 id; 同 id 跨上游 / 显式同别名归并成一个
-  别名 (写进 `models[].alias`). 顶层 `aliases` 键已废弃, 代理读取配置后从 `alias` 重建候选表.
-- 候选顺序 = 模型 `priority` 降序 (同值看 provider 的, 再同值按 `--providers` 顺
-  序); 0 最小, 缺省即 0.
-- 模型 `priority` 为负 = 该模型停用, provider 的为负 = 整家停用: 都只不进候选,
-  仍留在 `upstreams` 的 `models` (权重保留, TUI 可调回); 恢复时改回非负即可.
+- 表键与引用: 每个 provider 一条 `providers` 记录; 每个 provider 一把 key, 表键
+  `<供应商>-key`, `env` 取 store 里 `apiKey` 占位符去掉 `$` 后的名字; 每个模型一条
+  `models` 记录 (表键 `<供应商>-<模型 id>`, `name` 是上游真实模型名); 每个 (供应商, 模型)
+  一条 `upstreams` 记录, 三个字段分别引用前三张表的键.
+- 认证头写成 `providers[].headers` 的模板 `"Authorization": "Bearer ${key}"`; 生成器不写
+  真 key, 也不写旧的 `key_env` / `auth_header` / `priority` / `alias` / `billing` 字段
+  (旧权重的换算交给 `-migrate-config`, 见 §5.1).
+- 候选顺序与逻辑名: 给了 `--cfg` 就从已有配置继承 —— v1 配置直接沿用它的 `groups` 链序,
+  `locks` 原样保留; 旧格式配置按模型 `priority` 降序 -> provider `priority` 降序 ->
+  配置顺序排链, 并把同名 `billing` 合成 `locks.quota` 的成员组 (同时写
+  `quota_lock_group`). 不给 `--cfg` 时逻辑名取模型 id, 顺序取模型列表里的顺序.
+- `locks` 由手写维护: 生成器只写 `locks.quota` 与 `quota_lock_group` 这一组 (旧格式输入
+  时由同名 `billing` 合成成员), 其余锁种 (rate / concurrency / breaker / backoff /
+  lowperf) 的组要自己写进配置; 组里可以写具体 `upstreams` 键, 也可以写
+  `provider(key)/model` 模式, 展开后的成员清单不写回配置.
 - 模型参数 (store 的 `reasoning` / `thinkingLevelMap` / `contextWindow` / `maxTokens`)
-  搬进配置 `models[]` 的 snake_case 字段; 代理的 `GET /v1/models` 按逻辑名聚合下发
-  (推理等级按并集合并, 同名优先、没有同名取最低 effort; 两个上限取最小); 缺等级表时
-  agent 汇报 `UNSUPPORTED_REASONING_EFFORT` 拒发.
-- `key_env` 取 store 里 `apiKey` 的占位符名; `auth_header` 等从现有配置继承.
-- `--dry-run` 只打印; `--providers` 改上游顺序. 不传时缺省是 store 里除 `tg`
-  (`tg`, 代理自身) 与 `arkap` 外的全部 provider; arkap 要带就显式写进 `--providers`.
-- 额度组取模型的 `billing`, 生成到上游的 `models` (字段同名); 同家同名
-  一组, 不写归默认组. 上游的 `models` 现在固定写出 (权重在上面).
-- 不在 store 里的手加上游在重生成时会丢 (`build_upstreams` 只认 store 里的 provider);
-  要先在 store 里补 provider, 或重生成后手工补回.
+  搬进 `models` 表的 snake_case 字段; 代理的 `GET /v1/models` 按逻辑名聚合下发 (推理等级
+  按并集合并, 同名优先、没有同名取最低 effort; 两个上限取最小).
+- 旧格式配置里负 `priority` 的模型 (或整家 provider 为负 = 停用) 不进 `groups`; 生成器只
+  认模型列表里的 provider, 不在列表里的手加上游重生成时会丢, 要放回列表或在生成后手工
+  补回.
+- 模型列表里没有 `apiKey` 的 provider 跳过并告警 (v1 校验要求 `env` 非空).
+- `--list` 换模型列表, `--cfg` 继承链序, `--out` 写文件, `--dry-run` 只打印.
 
 ```bash
-# 本机版 (dotfiles 维护, 依赖本机 fff store):
-python3 scripts/gen_tollgate_config.py --dry-run
-python3 scripts/gen_tollgate_config.py
-# store 更新后同步代理自身目录条目 (agent 从 store 指向本代理):
-python3 scripts/upsert_tollgate_provider.py
 # 公开仓库示例 (不依赖 fff, 读 scripts/llm-models.example.json):
-python3 scripts/gen_tollgate_config.example.py
+python3 scripts/gen_tollgate_config.example.py --dry-run
+# 从已有配置继承逻辑名与候选顺序, 写到新文件:
+python3 scripts/gen_tollgate_config.example.py --cfg config.local.json --out config.v1.json
+# store 更新后同步代理自身目录条目:
+python3 scripts/upsert_tollgate_provider.example.py
 ```
 
-### 6.2 用 TUI settings 页调权重与调度参数
+### 6.2 用 TUI settings 页看调度参数与调度单元
 
-状态台第 3 个页签 (settings) 是三列并排: 第 1 列是全局调度参数 (写回
-`config.local.json` 的扁平顶层键, 其余字段与格式原样保留) 加供应商面板 (按优先级降序),
-第 2 / 3 列是模型与组的两栏列表, 组内行序即候选链顺序 (权重在 `config.local.json` 的
-`upstreams` / `upstreams[].models` 上的 `priority`; store 只读模型列表).
-`m` / `p` / `g` 聚焦模型 / provider / 调度参数, `+/-` 调值 (组行 = 组内移成员),
-全局参数按 `=` 在该行数值处原位输入 (缓冲反显当光标, Enter 提交, Esc 取消),
-供应商与模型的权重只用 `+/-` 调、不直接输入, `/` 过滤模型列表,
-`s` 保存并生成: 权重有改动时自动重生成配置 (aliases/upstreams 与权重 + 模型列表一致,
-含停用模型与停用 provider 剔除), 再热加载一次到位; `h` 热加载, `q` 退出.
-页面底部是信息区, 行数随内容动态占 (没有信息时一行都不占): 常驻告警 (未保存标记 /
-配置读不到 / store 读不到, 红字, 不消失, 逐条一行) → 瞬时结果 (操作结果与参数改动
-回显, 从出现起 10 秒后消失, 失败红字、说明用前景色) → 临时输入 (`/` 过滤).
-模型与 provider 优先级减到 -1 即停用 (前者停用该模型, 后者整家停用, 面板行尾标 "停用"; 都仍显示、可调回).
-组候选行 (组名标题下的成员逻辑名) 上的 `+/-` 改的是组成员顺序 (上移 = 靠近展开候选链
-首位), 写回配置的 `groups`; 到边界再按没有反应.
-全局参数区最后一区是**主题** (`深色` / `浅色`): `+/-` 翻转说明文字配色 —— 深色主题用亮黑
-(90), 浅色主题用浅蓝 (94). 它只在内存里, 不写配置、不随 `s` 落盘, 重启 TUI 回到深色.
+状态台第 3 个页签 (settings) 是三列并排: 第 1 列是顶层调度参数 (扁平键, 与
+`config.local.json` 同名) 加调度单元面板, 第 2 / 3 列是模型与组的两栏列表 (模型清单来自
+store); `m` / `p` / `g` 切到模型 / provider / 调度参数, `/` 过滤模型列表, `h` 热加载,
+`q` 退出.
+
+- 调度单元面板只读: 每个 `(provider, key)` 一行, 显示 `api_keys[].rpm_limit` 与
+  `concurrency` 的声明值 (没写显示 `-`). 两个值只决定运行时的出队节拍与并发上限起点,
+  改配置源文件即可.
+- v1 下模型面板也只看不改 (provider 面板的位置换成上面的调度单元区): 候选顺序由 `groups`
+  决定, 按 `+/-` 提示 "v1 配置: 候选顺序在 groups 里, 设置页只读", 按 `s` 提示
+  "v1 配置: 设置页只读, 请改配置源文件或用生成器", 都不写配置文件. 要调候选顺序就改
+  `groups` 的链序, 再按 `h`.
+- 顶层调度参数仍列在这里, `+/-` 与 `=` 能在内存里改数值并即时显示, 但 v1 下 `s` 不落盘,
+  重启 TUI 回到配置文件里的值; 这些键同样手改 `config.local.json` 后按 `h`.
+- 页面底部是信息区, 行数随内容动态占 (没有信息时一行都不占): 常驻告警 (配置读不到 /
+  store 读不到, 红字, 不消失, 逐条一行) → 瞬时结果 (操作结果与参数改动回显, 从出现起
+  10 秒后消失, 失败红字、说明用前景色) → 临时输入 (`/` 过滤).
+- 全局参数区最后一区是**主题** (`深色` / `浅色`): `+/-` 翻转说明文字配色 —— 深色主题用亮黑
+  (90), 浅色主题用浅蓝 (94). 它只在内存里, 不写配置, 重启 TUI 回到深色.
 
 ```bash
 # 同进程起代理 + 状态台 (q 退出):
 ./llm-request-tollgate -tui
-# 只看已常驻的服务 (settings 页改完 s/h = 发 SIGHUP; 不带地址用默认 127.0.0.1:8787):
+# 只看已常驻的服务 (settings 页按 h = 发 SIGHUP; 不带地址用默认 127.0.0.1:8787):
 ./llm-request-tollgate -tui-state
 # 或显式给地址:
 ./llm-request-tollgate -tui-state http://127.0.0.1:8787
 ```
 
-### 6.3 在第 1 页解锁与改粘性偏好
+### 6.3 在第 1 页解锁、重置并发上限与改粘性偏好
 
 锁与粘性都是运行状态, 在第 1 页 (active) 操作: 上方两张表带行光标, `h` / `j` / `k` / `l`
-移动 (上游表在上游名与各记账组格之间走, 模型表一行一格), 光标格反显; 单独按 `Esc`
-清掉光标 (两张表全都不选中), 再按 `j` / `k` 重新选起 (j 第一行, k 最后一行).
+移动 (上游表每个 `(provider, key)` 一行, 在供应商名与各锁种锁列之间走, 中间三列并发 /
+排队 / 错误不可选; 模型表一行一格), 光标格反显; 单独按 `Esc` 清掉光标 (两张表全都不
+选中), 再按 `j` / `k` 重新选起 (j 第一行, k 最后一行).
 
-- `u` 解锁光标处的锁: 光标在上游名 = 该上游全部锁 (记账组 / 模型 / 并发试探); 在记账组格 =
-  该组的额度锁 (默认组写 `def`); 在模型行 = 该 `上游/模型` 的熔断锁与退避.
-- 模型表按逻辑名分组, 分组标题是逻辑名 + 当前粘性偏好的剩余倒计时 (mm:ss), 偏好候选行前
-  标 `*`, 只列最近用过的逻辑名; `Enter` 把光标行置为该逻辑名的一次性偏好 (立即生效,
-  自动迁移规则照旧), `c` 清除该逻辑名 (别名或组) 的偏好 (回落配置首候选).
+- 上游表首列是 `provider-1(key-1)` 显示名, 并发列只有当前上限一个数; 锁列按锁种展开
+  (quota / rate / concurrency / breaker / backoff / lowperf 里此刻有锁的那几种各占一列,
+  列标题写锁种), 格内是剩余时间 (低性能锁黄字, 其余锁种红字), 组锁在被罩住的每一行都
+  显示.
+- 模型表第一行是逻辑名标题 (带粘性偏好剩余倒计时 mm:ss), 下面每行是
+  `provider-1(key-1)/model-name-1`, 只列最近用过的逻辑名; 组内行序即 `groups` 里的候选链
+  顺序, 带 `*` 的行是该逻辑名当前的粘性偏好.
+- `u` 解锁光标处的锁: 光标在供应商名 = 该调度单元下每个候选的全部锁; 在某锁种列 = 该
+  锁种 (按行内候选逐个发 `upstream` 加 `kind`); 在模型行 = 该候选的锁 (`upstream` 加
+  `model`).
+- `R` 重置光标所在上游行的并发上限: 回到 `api_keys[].concurrency` 声明值 (没写用 1) 并
+  落盘, 走 `POST /cap/reset?provider=&key=`; 只在光标位于上游表行时提示这个键, 其它位置
+  按键无动作、提示行也不显示.
+- `Enter` 把光标行置为该逻辑名的一次性偏好 (立即生效, 自动迁移规则照旧), `c` 清除该
+  逻辑名 (含 `groups` 的组名) 的偏好 (回落配置首候选).
 
-写入统一走 `POST /unlock` / `POST /sticky` (同进程发给自己, `-tui-state` 发给被观测服务),
-不写文件, 重启即回配置首候选; 结果与失败原因写在键位提示上方一行, 连续 10 秒无按键后
-反馈自动清掉、行光标自动隐藏 (等效按一次 Esc).
+写入统一走 `POST /unlock` / `POST /cap/reset` / `POST /sticky` (同进程发给自己,
+`-tui-state` 发给被观测服务), 不写文件, 重启即回配置首候选; 结果与失败原因写在键位提示
+上方一行, 连续 10 秒无按键后反馈自动清掉、行光标自动隐藏 (等效按一次 Esc).
 
 ## 7. 日志 / 状态文件 / 离线分析
 
@@ -262,15 +292,17 @@ python3 scripts/gen_tollgate_config.example.py
 | 文件 | 内容 | 生命周期 |
 |---|---|---|
 | `requests.jsonl` 与归档 | 每笔请求明细 | 永久保留, 外部清理 |
-| `gate-state.json` | 定时锁 (额度 / 熔断 / 低性能) 的到期时间与原因, 以及低性能锁的历史性能值 (各笔 r* 累加平均) | 锁内存在或历史样本 > 0, 重启恢复 |
+| `gate-state-2.json` | `version` / `locks` / `caps` / `perf` 四块: 六种锁的到期时间与原因 (`locks`), 各调度单元的并发上限 (`caps`, 键 `provider/key`), 低性能锁的历史性能值 (`perf`, 各笔 r* 累加平均) | 加解锁与上限变化即写盘, 历史样本最多每 10s 合并写一次; 重启恢复 |
 | `tui-pulse.json` | 每秒观测快照 (同进程 `-tui` 时) | 仅 `-tui` 时 |
+
+旧 `gate-state.json` 不读也不迁移: 里面的锁与上限不会带到 v1, 留着不影响运行, 可以直接删.
 
 `/state` 的 HTTP 面是只读输出, 见 [api.md](api.md) §6.
 
 ### 7.3 离线子命令
 
 ```bash
-./llm-request-tollgate -config config.local.json -check      # 校验配置 (缺 key_env 会报错)
+./llm-request-tollgate -config config.local.json -check      # 校验配置 (缺 api_keys[].env 的环境变量会报错)
 ./llm-request-tollgate -summary var/requests.jsonl           # 按 逻辑名×来源 汇总 (请求/429/token)
 ./llm-request-tollgate -summary var/                         # 传目录则跨天归档一起汇总
 ./llm-request-tollgate -usage var/ -windows 3h,12h,24h       # 上游+模型 × 窗口 token 分解
@@ -285,8 +317,8 @@ python3 scripts/gen_tollgate_config.example.py
 ```
 
 三项: 二进制存在 -> `-check` 配置可解析 -> `/v1/models` 返回 200. 退出码 0 = 全通过.
-密钥 (key_env) 要自己 export; 本机 dotfiles 维护的 `healthcheck.sh` 比示例版多一步
-"缺密钥时按服务那套 fff 加载自动重试".
+密钥 (`api_keys[].env` 对应的环境变量) 要自己 export; 本机 dotfiles 维护的
+`healthcheck.sh` 比示例版多一步 "缺密钥时按服务那套 fff 加载自动重试".
 
 ### 8.2 全量自测 (假上游, 不影响真上游)
 
@@ -305,11 +337,12 @@ python3 scripts/gen_tollgate_config.example.py
 |---|---|
 | 服务起不来 / 崩了重启 | `./deploy/tollgate.sh status`; systemctl 失败原因看 `journalctl --user -u tollgate.service -e` |
 | 提示缺二进制 / 缺配置 | install 会检查; 先 `make build` 与备好 `config.local.json` |
-| 密钥没加载 (401) | `./deploy/tollgate.sh logs` 看 `Loaded xxx.ai`; `-check` 验证 key_env |
-| 一片 429 | 先分 `gate` 字段: `locked` 看 `var/gate-state.json` (锁到几点、什么原因; 额度锁的到期时间可能来自上游响应里的重置时间); `sem_timeout` / `queue_timeout` 是并发 / 排队不够, 调 `gate` 参数 |
-| 某模型持续 429 / 慢 | 熔断锁只锁 `上游/模型`, 换别的模型或等锁到期; 看 `/state` 的 `cands[].models` |
-| hup 后不生效 | 确认改的是别名 / 上游 / 扁平全局键 (gate / timeouts 的 `*_sec` 键); 只有 `listen` / `log_path` 要重启 |
-| 上游报错种类怪 | `unclassified upstream error` 会打进服务日志, 按 docs/providers-api.md 补 `errors` 规则后 hup |
+| 密钥没加载 (401) | `./deploy/tollgate.sh logs` 看 `Loaded xxx.ai`; `-check` 验证 `api_keys[].env` |
+| 一片 429 | 先分 `gate` 字段 (见 [api.md](api.md) §5.2): `locked` 是候选全在锁里, 看 `var/gate-state-2.json` 的 `locks` (锁种 / 成员 / 到几点 / 原因; 额度与频率锁的到期时间可能来自上游响应里的重置时间), 或第 1 页各锁种的锁列; `sem_timeout` / `queue_timeout` 是并发 / 排队不够, 调 `api_keys[].concurrency` / `rpm_limit` 与顶层 `sem_wait_sec` / `queue_wait_sec` |
+| 某模型持续 429 / 慢 | 锁默认落在单条候选 (`upstreams` 键), 只有 `locks` 里配了组才连带整组; 换别的候选或等锁到期, 看第 1 页锁列与 `/state` 的 `cands[].groups` / `cands[].models` |
+| 锁不放开 / 上限要回收 | `curl -s -X POST '127.0.0.1:8787/unlock?upstream=u111'` 清该候选的锁 (再加 `model=` 只清该模型的候选, 加 `kind=quota` 只清某个锁种); `curl -s -X POST '127.0.0.1:8787/cap/reset?provider=p1&key=k1'` 把该调度单元的并发上限重置回声明值 |
+| hup 后不生效 | 确认改的是五张实体表 / `groups` / `locks` / 顶层扁平参数; 只有 `listen` / `log_path` 要重启 |
+| 上游报错种类怪 | `unclassified upstream error` 会打进服务日志, 按 docs/providers-api.md 补 `providers[].error` 规则后 hup |
 | 日志磁盘增长 | 归档不自动清理, 配 logrotate 或定时删除 |
 | 端口被占 | `listen` 改别的端口, 或找占用进程 |
 

@@ -33,6 +33,8 @@ func (a *App) serveSide(w http.ResponseWriter, r *http.Request) bool {
 		a.serveState(w, r)
 	case "/unlock":
 		a.serveUnlock(w, r)
+	case "/cap/reset":
+		a.serveCapReset(w, r)
 	case "/sticky":
 		a.serveSticky(w, r)
 	case "/v1/models":
@@ -59,11 +61,10 @@ func (a *App) serveSide(w http.ResponseWriter, r *http.Request) bool {
 
 // attempt 是一个候选: 上游 + 真实模型 + 该候选自己的调度状态。
 type attempt struct {
-	idx   int // 候选在 alias 列表里的下标 (粘性偏好按它记)
-	up    *UpstreamCfg
-	mod   string
-	group string
-	cd    *cand
+	idx int // 候选在 alias 列表里的下标 (粘性偏好按它记)
+	up  *UpstreamCfg
+	mod string
+	cd  *cand
 }
 
 // serveState 是一笔转发请求的全部上下文: 请求本身、观测账目, 以及候选链累积的统计。
@@ -209,7 +210,7 @@ func (s *serveState) pickAttempts() bool {
 		if !ok {
 			continue
 		}
-		s.attempts = append(s.attempts, attempt{idx: i, up: u, mod: tgt.Model, group: tgt.Group, cd: s.app.cands[u.ID]})
+		s.attempts = append(s.attempts, attempt{idx: i, up: u, mod: tgt.Model, cd: s.app.cands[u.ID]})
 	}
 	s.app.mu.RUnlock()
 	if !aliasOK {

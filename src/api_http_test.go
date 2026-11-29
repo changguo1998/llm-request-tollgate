@@ -213,21 +213,20 @@ func TestHTTPServeVersion(t *testing.T) {
 // 显式 null 的等级保持 null), contextWindow / maxTokens 取最小值。
 func TestServeModelsAggregatesMeta(t *testing.T) {
 	level := func(s string) *string { return &s }
-	cfg := &Config{
-		Upstreams: []UpstreamCfg{
-			{ID: "u1", BaseURL: "http://127.0.0.1:1/v1", Key: "k", Models: []ModelCfg{{
-				ID: "a", Alias: "m1", Priority: 10, Reasoning: true,
-				ThinkingLevelMap: map[string]*string{"low": level("low"), "high": level("high"), "medium": nil},
-				ContextWindow:    100000, MaxTokens: 8000,
-			}}},
-			{ID: "u2", BaseURL: "http://127.0.0.1:1/v1", Key: "k", Models: []ModelCfg{{
-				ID: "b", Alias: "m1", Priority: 5,
-				ThinkingLevelMap: map[string]*string{"low": level("low"), "high": nil, "medium": level("medium")},
-				ContextWindow:    200000, MaxTokens: 4000,
-			}}},
-		},
-		Aliases: map[string][][2]string{"m1": {{"u1", "a"}, {"u2", "b"}}},
+	cfg := &Config{}
+	addTestUp(t, cfg, "u1", "p1", "k1", "a", "http://127.0.0.1:1/v1", "real-a")
+	addTestUp(t, cfg, "u2", "p2", "k2", "b", "http://127.0.0.1:1/v1", "real-b")
+	cfg.Models["a"] = &Model{
+		Name: "real-a", Reasoning: true,
+		ThinkingLevelMap: map[string]*string{"low": level("low"), "high": level("high"), "medium": nil},
+		ContextWindow:    100000, MaxTokens: 8000,
 	}
+	cfg.Models["b"] = &Model{
+		Name:             "real-b",
+		ThinkingLevelMap: map[string]*string{"low": level("low"), "high": nil, "medium": level("medium")},
+		ContextWindow:    200000, MaxTokens: 4000,
+	}
+	cfg.Groups = map[string][]string{"m1": {"u1", "u2"}}
 	app := newTestAppCfg(t, cfg)
 	proxy := httptest.NewServer(app)
 	defer proxy.Close()

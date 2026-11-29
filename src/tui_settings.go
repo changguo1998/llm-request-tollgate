@@ -127,6 +127,11 @@ type tuiEditor struct {
 	gateDirty bool
 	gateErr   string
 
+	// v1 是配置按 v1 格式解析出来的快照 (解析失败为 nil, 供应商面板退回旧 store 视图);
+	// 供应商面板用它列 (provider, key) 调度单元的只读声明值 (§6 第 6 行)。
+	v1    *Config
+	units []tuiUnit
+
 	// 锁恢复探测开关 (配置扁平顶层键, 本项目也用 gate 列表编辑)。
 	probeOn bool
 }
@@ -225,6 +230,59 @@ func newTuiEditor(cfgPath string) *tuiEditor {
 
 func (e *tuiEditor) usable() bool { return e.store != nil && e.cfg != nil }
 
+// tuiUnit 是设置页供应商面板的一行: 一个调度单元 (provider, key) 与它的声明值
+// (rpm_limit / concurrency); 只读 (§6 第 6 行), 没写的声明值写 "-"。
+type tuiUnit struct {
+	disp, rpm, conc string
+}
+
+// loadV1 按 v1 格式解析配置 (离线模式: 缺环境变量不算错), 供只读面板用; 解析失败
+// (含旧格式配置) 时清空快照, 面板退回旧的 store 视图。
+func (e *tuiEditor) loadV1() {
+	e.v1, e.units = nil, nil
+	cfg, err := loadConfigOpt(e.config, true)
+	if err != nil {
+		return
+	}
+	e.v1, e.units = cfg, declUnits(cfg)
+}
+
+// declUnits 列出所有调度单元 (provider, key) 的声明值: 单元取自 upstreams 表 (只有被
+// 候选引用过的 key 才占行), 顺序先 provider 表键再 key 表键。
+func declUnits(c *Config) []tuiUnit {
+	seen := map[[2]string]bool{}
+	for _, u := range c.Upstreams {
+		if u == nil {
+			continue
+		}
+		seen[[2]string{u.Provider, u.Key}] = true
+	}
+	pairs := make([][2]string, 0, len(seen))
+	for p := range seen {
+		pairs = append(pairs, p)
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i][0] != pairs[j][0] {
+			return pairs[i][0] < pairs[j][0]
+		}
+		return pairs[i][1] < pairs[j][1]
+	})
+	out := make([]tuiUnit, 0, len(pairs))
+	for _, p := range pairs {
+		unit := tuiUnit{disp: c.providerName(p[0]) + "(" + c.keyName(p[1]) + ")", rpm: "-", conc: "-"}
+		if k := c.ApiKeys[p[1]]; k != nil {
+			if k.RpmLimit != nil {
+				unit.rpm = strconv.Itoa(*k.RpmLimit)
+			}
+			if k.Concurrency != nil {
+				unit.conc = strconv.Itoa(*k.Concurrency)
+			}
+		}
+		out = append(out, unit)
+	}
+	return out
+}
+
 func (e *tuiEditor) load() error {
 	b, err := os.ReadFile(e.path)
 	if err != nil {
@@ -237,6 +295,7 @@ func (e *tuiEditor) load() error {
 		return err
 	}
 	e.store = top
+	e.loadV1()
 	cb, err := os.ReadFile(e.config)
 	if err != nil {
 		e.err = "配置读不到: " + err.Error()

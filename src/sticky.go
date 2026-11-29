@@ -16,7 +16,7 @@ import (
 // 好几分钟起跳, 期间不该让每笔请求都先撞它一次再走备用; 熔断锁是连续失败到阈值才上,
 // 一上锁就迁走偏好, 免得它一解锁又把流量全吸回去再坏一轮。
 func stickyLongLock(reason string) bool {
-	return reason == "quota" || reason == lowPerfReason || reason == "breaker"
+	return reason == lockQuota || reason == lockRate || reason == lockBreaker || reason == lockLowPerf
 }
 
 // stickyPref 是一个逻辑名的偏好状态。

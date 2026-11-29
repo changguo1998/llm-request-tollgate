@@ -58,14 +58,14 @@ func TestStickyLongLockMigratesImmediately(t *testing.T) {
 	}
 }
 
-// stickyLongLock 认三类长期锁原因。
+// stickyLongLock 认四类长期锁原因 (额度 / 频率 / 低性能 / 熔断)。
 func TestStickyLongLockReasons(t *testing.T) {
-	for _, r := range []string{"quota", lowPerfReason, "breaker"} {
+	for _, r := range []string{lockQuota, lockRate, lowPerfReason, lockBreaker} {
 		if !stickyLongLock(r) {
 			t.Fatalf("%q 应视为长期锁", r)
 		}
 	}
-	for _, r := range []string{"concurrency", ""} {
+	for _, r := range []string{lockConcurrency, lockBackoff, ""} {
 		if stickyLongLock(r) {
 			t.Fatalf("%q 不应视为长期锁", r)
 		}
@@ -94,16 +94,13 @@ func TestStickyPruneInvalidatesOnConfigChange(t *testing.T) {
 }
 
 // 第 1 页置粘性偏好到候选链第二位, 第 3 页调优先级后候选重排: 偏好应跟着同一
-// 上游/模型 走 (新下标), 而不是留在原位置点错候选 (复现: 重排前偏好下标 1 钉在
+// 候选 (U) 走 (新下标), 而不是留在原位置点错候选 (复现: 重排前偏好下标 1 钉在
 // 固定位置, 重排后仍返回 1, 但 1 已经是别的候选)。
 func TestStickyFollowsModelOnPriorityReorder(t *testing.T) {
-	cfg := &Config{
-		Upstreams: []UpstreamCfg{
-			{ID: "u1", BaseURL: "http://127.0.0.1:1/v1"},
-			{ID: "u2", BaseURL: "http://127.0.0.1:2/v1"},
-		},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}, {"u2", "real-2"}}},
-	}
+	base := "http://127.0.0.1:1/v1"
+	cfg := testConfig(t, base)
+	addTestUp(t, cfg, "u2", "p2", "k2", "m2", "http://127.0.0.1:2/v1", "real-2")
+	cfg.Groups = map[string][]string{"m1": {"u1", "u2"}}
 	app := newTestAppCfg(t, cfg)
 	// 第 1 页 Enter: 置偏好到 u2/real-2 (候选链第二位, 下标 1)。
 	app.sticky.set("m1", 1)
@@ -111,24 +108,19 @@ func TestStickyFollowsModelOnPriorityReorder(t *testing.T) {
 		t.Fatalf("置偏好后应为 1, 实为 %d", got)
 	}
 	// 第 3 页调优先级: u2/real-2 提到 u1/real-1 前面, 保存后热加载。
-	app.applyConfig(&Config{
-		Upstreams: []UpstreamCfg{
-			{ID: "u1", BaseURL: "http://127.0.0.1:1/v1"},
-			{ID: "u2", BaseURL: "http://127.0.0.1:2/v1"},
-		},
-		Aliases: map[string][][2]string{"m1": {{"u2", "real-2"}, {"u1", "real-1"}}},
-	})
-	// 偏好应跟随模型身份: u2/real-2 现为首位 (下标 0), 而不是留在 1 点错到 u1/real-1。
+	next := testConfig(t, base)
+	addTestUp(t, next, "u2", "p2", "k2", "m2", "http://127.0.0.1:2/v1", "real-2")
+	next.Groups = map[string][]string{"m1": {"u2", "u1"}}
+	next.Listen, next.LogPath = cfg.Listen, cfg.LogPath
+	app.applyConfig(prepareTest(t, next))
+	// 偏好应跟随候选身份: u2/real-2 现为首位 (下标 0), 而不是留在 1 点错到 u1/real-1。
 	if got, _ := app.sticky.prefIdx("m1", 2, 0, time.Time{}); got != 0 {
-		t.Fatalf("重排后偏好应跟随模型到新下标 0, 实为 %d (仍钉在旧下标会点错候选)", got)
+		t.Fatalf("重排后偏好应跟随候选到新下标 0, 实为 %d (仍钉在旧下标会点错候选)", got)
 	}
 	// 候选被移除的照旧作废: u2 不在链里了, 回落到配置首候选。
-	app.applyConfig(&Config{
-		Upstreams: []UpstreamCfg{
-			{ID: "u1", BaseURL: "http://127.0.0.1:1/v1"},
-		},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	})
+	third := testConfig(t, base)
+	third.Listen, third.LogPath = cfg.Listen, cfg.LogPath
+	app.applyConfig(prepareTest(t, third))
 	if got, _ := app.sticky.prefIdx("m1", 1, 0, time.Time{}); got != 0 {
 		t.Fatalf("偏好候选被移除后应回落首候选, 实为 %d", got)
 	}
@@ -283,21 +275,17 @@ func TestStickyPairsInFlightKeepsFullTtl(t *testing.T) {
 
 // --- 集成: 代理链路下的偏好排序与迁移 ---
 
-// twoUpApp 起一个两候选 App: 都指向两个假上游, 别名 m1 -> [u1, u2]。
-// 各 handler 返回状态由调用方设定 (nil 用原子计数变量)。
+// twoUpApp 起一个两候选 App: 两家 provider 各指向一个假上游, 逻辑名 m1 -> [u1, u2]
+// (候选各用一把 key, 因为一把 key 只能隶属一个 provider)。
 func twoUpApp(t *testing.T, u1, u2 http.Handler, gate GateCfg) (*App, *httptest.Server) {
 	t.Helper()
 	s1 := httptest.NewServer(u1)
 	t.Cleanup(s1.Close)
 	s2 := httptest.NewServer(u2)
 	t.Cleanup(s2.Close)
-	cfg := &Config{
-		Upstreams: []UpstreamCfg{
-			{ID: "u1", BaseURL: s1.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true},
-			{ID: "u2", BaseURL: s2.URL, AuthHeader: "Authorization", Key: "k", IncludeUsage: true},
-		},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}, {"u2", "real-2"}}},
-	}
+	cfg := testConfig(t, s1.URL)
+	addTestUp(t, cfg, "u2", "p2", "k2", "m2", s2.URL, "real-2")
+	cfg.Groups = map[string][]string{"m1": {"u1", "u2"}}
 	app := appWithGate(t, cfg, gate)
 	proxy := httptest.NewServer(app)
 	t.Cleanup(proxy.Close)
@@ -493,8 +481,8 @@ func TestStickyProxyLongLockMigratesImmediately(t *testing.T) {
 		RetryBackoffMs: []int{5, 10, 15}, QuotaLockMs: 3000})
 	url := proxy.URL + "/v1/chat/completions"
 
-	// 先把 u1 的模型锁上额度锁 (仓库唯一候选 u1/real-1 的默认组)。
-	app.addLockGroup(app.cands["u1"], "", "quota", 3*time.Second, upstreamPath)
+	// 先把 u1 的候选锁上额度锁 (U 级, 未配 locks.quota 组所以只罩它自己)。
+	app.addLock(app.cands["u1"], lockQuota, 3*time.Second, upstreamPath)
 
 	// 第一笔: u1 锁内预检跳过 -> u2 服务, 长期锁顶班, 偏好立即迁移到 u2。
 	if status, _ := postJSON(t, url, `{"model":"m1","messages":[]}`); status != http.StatusOK {

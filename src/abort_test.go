@@ -49,7 +49,7 @@ func TestShouldAbortStream(t *testing.T) {
 // 配置口径: 未写 abort_timeout_sec 缺省 60s; 显式 0 = 关闭; 显式值按秒转毫秒。
 func TestConfigAbortTimeout(t *testing.T) {
 	var c Config
-	if got := c.limitAbortTimeoutSec(); got != 60 {
+	if got := c.abortTimeoutSec(); got != 60 {
 		t.Errorf("未写应缺省 60s, 得到 %v", got)
 	}
 	if got := c.gate().AbortTimeoutMs; got != 60000 {
@@ -69,12 +69,9 @@ func TestConfigAbortTimeout(t *testing.T) {
 
 // 配置 JSON 装载: abort_timeout_sec 显式 0 保持关闭 (normGate 不该给它补缺省)。
 func TestConfigAbortTimeoutLoadFromJSON(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "tollgate.json")
-	if err := os.WriteFile(path, []byte(`{"abort_timeout_sec": 0, "upstreams": []}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	c, err := loadConfigOpt(path, true)
+	body := strings.Replace(v1Base, `"groups": {"g1": ["u1"]}`,
+		`"groups": {"g1": ["u1"]}, "abort_timeout_sec": 0`, 1)
+	c, err := loadConfigOpt(writeV1(t, body), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +82,7 @@ func TestConfigAbortTimeoutLoadFromJSON(t *testing.T) {
 
 // cand 的历史性能 / 窗口峰值 / 低性能锁查询 (打断判定的数据来源)。
 func TestCandAbortHelpers(t *testing.T) {
-	cd := newCand("u1")
+	cd := newTestCand()
 	if _, _, ok := cd.perfHist("m"); ok {
 		t.Error("没有样本时应 ok=false")
 	}
@@ -96,11 +93,13 @@ func TestCandAbortHelpers(t *testing.T) {
 		t.Error("没有锁时不应判定为 lowperf")
 	}
 
-	cd.lockModel("m", lowPerfReason, time.Hour, "")
+	cd.lockKind(lockLowPerf, lowPerfReason, time.Hour, "")
 	if !cd.modelLowPerfLocked("m") {
 		t.Error("lowperf 锁内应判定为 true")
 	}
-	cd.lockModel("m", "breaker", time.Hour, "") // 熔断锁覆盖: 不是 lowperf
+	// 熔断锁是另一种锁, 与 lowperf 各记一条: 清掉 lowperf 后不该再判 true。
+	cd.clearKind(lockLowPerf)
+	cd.lockKind(lockBreaker, lockBreaker, time.Hour, "")
 	if cd.modelLowPerfLocked("m") {
 		t.Error("熔断锁不是 lowperf, 不应判定")
 	}
@@ -169,29 +168,38 @@ func TestRelayStreamNoAbortAfterDone(t *testing.T) {
 	}
 }
 
-// checkStreamAbort 的豁免分支: 名单内的模型即使解码超时也不判打断; 非豁免且条件齐备会命中。
+// checkStreamAbort 的豁免分支: 名单内的候选即使解码超时也不判打断; 非豁免且条件齐备会命中。
 func TestCheckStreamAbortExemptAndHit(t *testing.T) {
-	app := newTestApp(t, "http://127.0.0.1:1", GateCfg{IntervalMs: 5, SemWaitMs: 50, QueueWaitMs: 200,
+	gate := GateCfg{IntervalMs: 5, SemWaitMs: 50, QueueWaitMs: 200,
 		AbortTimeoutMs: 100, LowPerfAvgMax: 15, LowPerfRelMax: 0.2, LowPerfLockMs: 2000,
-		RetryBackoffMs: []int{5, 10, 15}}, nil)
-	cd := app.candOf("u1")
-	cd.mu.Lock()
-	mg := cd.gate("real-1")
-	mg.perfN, mg.perfSum = 2, 200 // hist = 100
-	cd.mu.Unlock()
+		RetryBackoffMs: []int{5, 10, 15}}
+	// 豁免名单在配置层 (app.lowPerfExempt): 豁免与非豁免各起一个 App。
+	exemptCfg := testConfig(t, "http://127.0.0.1:1")
+	exemptCfg.LowPerfExempt = []string{"upstream:u1"}
+	exemptApp := appWithGate(t, exemptCfg, gate)
+	hitApp := newTestApp(t, "http://127.0.0.1:1", gate, nil)
+	seed := func(app *App) *cand {
+		t.Helper()
+		cd := app.candOf("u1")
+		cd.mu.Lock()
+		mg := cd.gate("real-1")
+		mg.perfN, mg.perfSum = 2, 200 // hist = 100
+		cd.mu.Unlock()
+		return cd
+	}
 	up := &UpstreamCfg{ID: "u1"}
 
 	// 豁免: 即使解码超时 + 性能极低也不命中。
-	exempt := &serveState{app: app, gate: app.gate, servedUp: up, heldCand: cd}
-	exempt.gate.LowPerfExempt = []string{"real-1"}
+	exempt := &serveState{app: exemptApp, gate: exemptApp.gate, servedUp: up, heldCand: seed(exemptApp)}
 	h1 := &relayHint{}
 	exempt.checkStreamAbort("real-1", 10, 100, time.Now().Add(-2*time.Second), h1)
 	if exempt.aborted || h1.Abort {
-		t.Errorf("豁免模型不应打断: aborted=%v hint=%+v", exempt.aborted, h1)
+		t.Errorf("豁免候选不应打断: aborted=%v hint=%+v", exempt.aborted, h1)
 	}
 
 	// 非豁免: d=2s > 100ms, r=10/2000*1000=5 < 15, hist=100, 5 < 20 => 命中。
-	hit := &serveState{app: app, gate: app.gate, servedUp: up, heldCand: cd}
+	cd := seed(hitApp)
+	hit := &serveState{app: hitApp, gate: hitApp.gate, servedUp: up, heldCand: cd}
 	h2 := &relayHint{}
 	hit.checkStreamAbort("real-1", 10, 100, time.Now().Add(-2*time.Second), h2)
 	if !hit.aborted || !h2.Abort || hit.abortMs <= 100 || hit.abortR <= 0 || hit.abortR >= 15 {
@@ -203,38 +211,46 @@ func TestCheckStreamAbortExemptAndHit(t *testing.T) {
 }
 
 // checkLowPerf 的展示判定: 三路低性能阈值 (lb低吞吐绝对/相对 / 解码时长过长 / 首字节
-// 时延过长) 各自独立命中并分别上色, 只供 TUI 变色, 不置打断态; 豁免名单内的模型不判。
+// 时延过长) 各自独立命中并分别上色, 只供 TUI 变色, 不置打断态; 豁免名单内的候选不判。
 func TestCheckLowPerf(t *testing.T) {
-	app := newTestApp(t, "http://127.0.0.1:1", GateCfg{IntervalMs: 5}, nil)
-	cd := app.candOf("u1")
-	cd.mu.Lock()
-	mg := cd.gate("real-1")
-	mg.perfN, mg.perfSum = 2, 200 // hist = 100, 相对门槛 20% = 20
-	cd.mu.Unlock()
+	gate := GateCfg{IntervalMs: 5}
+	app := newTestApp(t, "http://127.0.0.1:1", gate, nil)
+	exemptCfg := testConfig(t, "http://127.0.0.1:1")
+	exemptCfg.LowPerfExempt = []string{"upstream:u1"}
+	exemptApp := appWithGate(t, exemptCfg, gate)
+	seed := func(app *App) *cand {
+		t.Helper()
+		cd := app.candOf("u1")
+		cd.mu.Lock()
+		mg := cd.gate("real-1")
+		mg.perfN, mg.perfSum = 2, 200 // hist = 100, 相对门槛 20% = 20
+		cd.mu.Unlock()
+		return cd
+	}
 
 	base := GateCfg{LowPerfAvgMax: 15, LowPerfRelMax: 0.2, LowPerfTtfbMaxMs: 0, AbortTimeoutMs: 0}
-	exempt := base
-	exempt.LowPerfExempt = []string{"real-1"}
 	now := time.Now()
 	cases := []struct {
 		name     string
 		g        GateCfg
+		app      *App
 		tokens   int
 		bytes    int64
 		firstAgo time.Duration
 		want     lowPerfHits
 	}{
 		// r = tokens/firstAgo(ms)*1000; sentAt 固定 1s 前 (ttfb = 1s - firstAgo)。
-		{"未命中", base, 1, 100, 40 * time.Millisecond, lowPerfHits{}},                // r≈25, >= 20 且 >= 15
-		{"绝对平均过低", base, 10, 100, 800 * time.Millisecond, lowPerfHits{perf: true}}, // r≈12.5 < 15
-		{"相对过低", base, 1, 100, 53 * time.Millisecond, lowPerfHits{perf: true}},     // r≈18.9 < 20, 且 >= 15
-		{"解码时长过长", GateCfg{LowPerfAvgMax: 15, AbortTimeoutMs: 500}, 10, 100, time.Second,
+		{"未命中", base, app, 1, 100, 40 * time.Millisecond, lowPerfHits{}},                // r≈25, >= 20 且 >= 15
+		{"绝对平均过低", base, app, 10, 100, 800 * time.Millisecond, lowPerfHits{perf: true}}, // r≈12.5 < 15
+		{"相对过低", base, app, 1, 100, 53 * time.Millisecond, lowPerfHits{perf: true}},     // r≈18.9 < 20, 且 >= 15
+		{"解码时长过长", GateCfg{LowPerfAvgMax: 15, AbortTimeoutMs: 500}, app, 10, 100, time.Second,
 			lowPerfHits{decode: true, perf: true}}, // d=1s>500ms, r=10<15 也 <20
-		{"高延迟(ttfb过长)", GateCfg{LowPerfTtfbMaxMs: 300}, 0, 0, 500 * time.Millisecond, lowPerfHits{ttfb: true}}, // ttfb=500ms>300
-		{"豁免名单", exempt, 10, 100, 800 * time.Millisecond, lowPerfHits{}},
+		{"高延迟(ttfb过长)", GateCfg{LowPerfTtfbMaxMs: 300}, app, 0, 0, 500 * time.Millisecond, lowPerfHits{ttfb: true}}, // ttfb=500ms>300
+		{"豁免名单", base, exemptApp, 10, 100, 800 * time.Millisecond, lowPerfHits{}},
 	}
 	for _, c := range cases {
-		st := &serveState{app: app, gate: c.g, servedUp: &UpstreamCfg{ID: "u1"}, heldCand: cd,
+		cd := seed(c.app)
+		st := &serveState{app: c.app, gate: c.g, servedUp: &UpstreamCfg{ID: "u1"}, heldCand: cd,
 			sentAt: now.Add(-time.Second)}
 		if got := st.checkLowPerf("real-1", c.tokens, c.bytes, now.Add(-c.firstAgo)); got != c.want {
 			t.Errorf("%s: checkLowPerf = %+v, 期望 %+v", c.name, got, c.want)
@@ -363,11 +379,11 @@ func TestStreamAbortIntegration(t *testing.T) {
 	if n, sum, ok := cd.perfHist("real-1"); !ok || n != n0 || sum != sum0 {
 		t.Errorf("打断请求不应计入性能样本: 前 (%d, %v) -> 后 (%d, %v)", n0, sum0, n, sum)
 	}
-	// 锁落盘: gate-state.json 里有该模型的 lowperf 锁。
-	stPath := filepath.Join(filepath.Dir(app.logW.Name()), "gate-state.json")
+	// 锁落盘: gate-state-2.json 里有该候选的 lowperf 锁 (锁按 (锁种, U) 记账)。
+	stPath := filepath.Join(filepath.Dir(app.logW.Name()), "gate-state-2.json")
 	stb, err := os.ReadFile(stPath)
 	if err != nil {
-		t.Fatalf("gate-state.json 应存在: %v", err)
+		t.Fatalf("gate-state-2.json 应存在: %v", err)
 	}
 	var st gateState
 	if err := json.Unmarshal(stb, &st); err != nil {
@@ -375,12 +391,12 @@ func TestStreamAbortIntegration(t *testing.T) {
 	}
 	found := false
 	for _, l := range st.Locks {
-		if l.Upstream == "u1" && l.Model == "real-1" && l.Reason == lowPerfReason {
+		if l.Upstream == "u1" && l.Kind == lowPerfReason {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("gate-state.json 应有 u1/real-1 的 lowperf 锁: %s", stb)
+		t.Errorf("gate-state-2.json 应有 u1 的 lowperf 锁: %s", stb)
 	}
 	// 观测: 有 abort 事件, 且同一请求不再发 ok。
 	evs, _ := app.eventsSince(0)

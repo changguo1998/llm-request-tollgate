@@ -12,28 +12,32 @@ import (
 	"time"
 )
 
-func TestForceUnlock(t *testing.T) {
-	app := newTestAppCfg(t, &Config{
-		Upstreams: []UpstreamCfg{{ID: "u1", BaseURL: "http://example.invalid/v1", AuthHeader: "Authorization", Key: "k"}},
-		Aliases:   map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	})
+// lockedCand 起一个带单候选 u1 的 App, 并给它加 quota / breaker / concurrency 三把锁。
+func lockedCand(t *testing.T) (*App, *cand) {
+	t.Helper()
+	app := newTestAppCfg(t, testConfig(t, "http://example.invalid/v1"))
 	c := app.cands["u1"]
-	c.lockModel("real-1", "breaker", time.Minute, "")
-	c.lockGroup("g1", "quota", time.Minute, "")
-	c.lockConcurrency("concurrency", time.Minute)
-	if locked, _, _ := c.locked("real-1", "g1"); !locked {
+	c.lockKind(lockQuota, lockQuota, time.Minute, "")
+	c.lockKind(lockBreaker, lockBreaker, time.Minute, "")
+	c.lockConcurrency(lockConcurrency, time.Minute)
+	return app, c
+}
+
+func TestForceUnlock(t *testing.T) {
+	app, c := lockedCand(t)
+	if locked, _, _ := c.locked(); !locked {
 		t.Fatal("先应处于锁中")
 	}
 
 	n := app.forceUnlock("", "", "")
-	if n < 3 {
-		t.Fatalf("应清掉 3 把锁 (模型/组/并发), 得到 %d", n)
+	if n != 3 {
+		t.Fatalf("应清掉 3 把锁 (quota / breaker / concurrency), 得到 %d", n)
 	}
-	if locked, _, _ := c.locked("real-1", "g1"); locked {
+	if locked, _, _ := c.locked(); locked {
 		t.Fatal("强制解锁后不应再锁")
 	}
 	c.mu.Lock()
-	left := len(c.modelGates["real-1"].lock.reason) + len(c.groupLocks) + len(c.concLock.reason)
+	left := len(c.locks) + boolToInt(c.concLock)
 	c.mu.Unlock()
 	if left != 0 {
 		t.Fatalf("清锁后内部不应残留锁状态")
@@ -49,37 +53,42 @@ func TestForceUnlock(t *testing.T) {
 	}
 }
 
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
 func TestForceUnlockFilter(t *testing.T) {
-	app := newTestAppCfg(t, &Config{
-		Upstreams: []UpstreamCfg{{ID: "u1", BaseURL: "http://example.invalid/v1", AuthHeader: "Authorization", Key: "k"}},
-		Aliases:   map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	})
-	c := app.cands["u1"]
-	c.lockModel("real-1", "breaker", time.Minute, "")
-	c.lockModel("real-2", "breaker", time.Minute, "")
-	if n := app.forceUnlock("u1", "real-1", ""); n != 1 {
-		t.Fatalf("只清 real-1 应为 1, 得到 %d", n)
+	cfg := testConfig(t, "http://example.invalid/v1")
+	addTestUp(t, cfg, "u2", "p1", "k1", "m2", "http://example.invalid/v1", "real-2")
+	app := newTestAppCfg(t, cfg)
+	c1, c2 := app.cands["u1"], app.cands["u2"]
+	c1.lockKind(lockBreaker, lockBreaker, time.Minute, "")
+	c2.lockKind(lockBreaker, lockBreaker, time.Minute, "")
+	if n := app.forceUnlock("u1", "", ""); n != 1 {
+		t.Fatalf("只清 u1 应为 1, 得到 %d", n)
 	}
-	if locked, _, _ := c.locked("real-1", ""); locked {
-		t.Fatal("real-1 应已解锁")
+	if locked, _, _ := c1.locked(); locked {
+		t.Fatal("u1 应已解锁")
 	}
-	if locked, _, _ := c.locked("real-2", ""); !locked {
-		t.Fatal("real-2 应仍锁着")
+	if locked, _, _ := c2.locked(); !locked {
+		t.Fatal("u2 应仍锁着")
+	}
+	// 按真实模型名过滤: 只有 model 名匹配的那条候选被清。
+	if n := app.forceUnlock("", "real-2", ""); n != 1 {
+		t.Fatalf("按模型过滤应清 1 条, 得到 %d", n)
+	}
+	if locked, _, _ := c2.locked(); locked {
+		t.Fatal("u2 应已解锁")
 	}
 }
 
-// 解锁单个记账组 (第 1 页上游表的记账格): 只清那一把额度锁, 模型锁 / 并发锁 / 其它组
-// 都不动; group=def 是默认组。不给 group 时 (forceUnlock 的旧路径) 仍清整条上游。
-func TestUnlockSingleGroup(t *testing.T) {
-	app := newTestAppCfg(t, &Config{
-		Upstreams: []UpstreamCfg{{ID: "u1", BaseURL: "http://example.invalid/v1", AuthHeader: "Authorization", Key: "k"}},
-		Aliases:   map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	})
-	c := app.cands["u1"]
-	c.lockModel("real-1", "breaker", time.Minute, "")
-	c.lockGroup("g1", "quota", time.Minute, "")
-	c.lockGroup(defaultGroup, "quota", time.Minute, "")
-	c.lockConcurrency("concurrency", time.Minute)
+// 解锁单个锁种 (第 1 页候选行的锁格): 只清那一把, 其它锁种都不动; 不给 kind 时
+// (forceUnlock 的旧路径) 仍清整条候选。
+func TestUnlockSingleKind(t *testing.T) {
+	app, c := lockedCand(t)
 
 	post := func(q string) int {
 		t.Helper()
@@ -97,56 +106,46 @@ func TestUnlockSingleGroup(t *testing.T) {
 		}
 		return v.Cleared
 	}
-	groupLocked := func(name string) bool {
+	lockedKind := func(kind string) bool {
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		_, ok := c.groupLocks[name]
+		_, ok := c.locks[kind]
 		return ok
 	}
 
-	if n := post("?upstream=u1&group=g1"); n != 1 {
-		t.Fatalf("只清 g1 应为 1, 得到 %d", n)
+	if n := post("?upstream=u1&kind=quota"); n != 1 {
+		t.Fatalf("只清 quota 应为 1, 得到 %d", n)
 	}
-	if groupLocked("g1") {
-		t.Error("g1 应已解锁")
+	if lockedKind(lockQuota) {
+		t.Error("quota 应已解锁")
 	}
-	if !groupLocked(defaultGroup) {
-		t.Error("默认组不该被 g1 的解锁清掉")
-	}
-	if locked, _, _ := c.locked("real-1", ""); !locked {
-		t.Error("模型锁不该被组解锁清掉")
+	if !lockedKind(lockBreaker) {
+		t.Error("熔断锁不该被 quota 的解锁清掉")
 	}
 	c.mu.Lock()
-	conc := c.concLock.reason
+	conc := c.concLock
 	c.mu.Unlock()
-	if conc == "" {
-		t.Error("并发试探锁不该被组解锁清掉")
+	if !conc {
+		t.Error("并发试探锁不该被 quota 的解锁清掉")
 	}
 
-	if n := post("?upstream=u1&group=def"); n != 1 {
-		t.Fatalf("group=def 应清默认组 (1), 得到 %d", n)
+	if n := post("?upstream=u1&kind=breaker"); n != 1 {
+		t.Fatalf("只清 breaker 应为 1, 得到 %d", n)
 	}
-	if groupLocked(defaultGroup) {
-		t.Error("默认组应已解锁")
+	if lockedKind(lockBreaker) {
+		t.Error("breaker 应已解锁")
 	}
-	if locked, _, _ := c.locked("real-1", ""); !locked {
-		t.Error("默认组解锁也不该动模型锁")
-	}
-
-	// group 单独给: 不知道哪个上游, 应拒绝而不是退化成清全部。
-	rec := httptest.NewRecorder()
-	app.serveUnlock(rec, httptest.NewRequest(http.MethodPost, "/unlock?group=g1", nil))
-	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("只给 group 应 400, 得到 %d", rec.Code)
-	}
-	if locked, _, _ := c.locked("real-1", ""); !locked {
-		t.Error("400 不该动任何锁")
+	c.mu.Lock()
+	conc = c.concLock
+	c.mu.Unlock()
+	if !conc {
+		t.Error("并发试探锁不该被 breaker 的解锁清掉")
 	}
 
-	if n := post("?upstream=u1"); n < 2 {
-		t.Fatalf("不给 group 时仍应清整条上游 (模型锁 + 并发锁), 得到 %d", n)
+	if n := post("?upstream=u1"); n != 1 {
+		t.Fatalf("不给 kind 时仍应清整条候选 (剩下的并发锁), 得到 %d", n)
 	}
-	if locked, _, _ := c.locked("real-1", ""); locked {
-		t.Error("整条上游解锁后模型锁应没了")
+	if locked, _, _ := c.locked(); locked {
+		t.Error("整条候选解锁后不应再有锁")
 	}
 }

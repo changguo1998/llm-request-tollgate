@@ -1,8 +1,8 @@
 # 上游错误分类：逻辑 / 调研结果 / 配置样例
 
-> 用途：为 v2 的 `errors` 规则表提供判定逻辑、依据与可直接落地的配置样例 (design.md §5.5.2 的
-> 三档分类, D13 / D17)。
-> 调研日期 2026-10-13。第 2 节含对真实上游的一次性直连实测。
+> 用途：为 `providers[].error` 的按序规则数组提供判定逻辑、依据与可直接落地的配置样例
+> (配置格式 v1, 见 `docs/design-config-v1.md` §4.6 与 D31)。
+> 调研日期 2026-10-13；第 2 节含对真实上游的一次性直连实测, 第 3 节已按配置格式 v1 改写。
 > 脱敏：本文不含真实密钥、账号标识与自建网关地址 (base_url 一律写占位符或公开厂商域名) ——
 > `config.local.json` 是 gitignored 的「地址与密钥不入库」文件, 真实值只在那里。
 
@@ -12,8 +12,8 @@
 
 ## 1.1 一句话原则
 
-**状态码只用来收敛候选集, 定类必须落到 body 的结构化字段或关键词；判不出来就走通用兜底 + 记账,
-绝不默认当额度锁。**
+**状态码只用来收敛候选集, 定类必须落到 body 的结构化字段或关键词；判不出来就走通用兜底并记一条
+未分类样本, 绝不默认当额度锁。**
 
 理由：多家的 429 都是「限流与额度共用」的状态码, 且额度错误的状态码会随网关版本漂移。
 
@@ -29,32 +29,40 @@
 ## 1.2 判定流水线（顺序固定）
 
 1. **前提**：只在「首字节尚未写给下游」时分类。流已开始就没有分类可言, 只能发 SSE error 事件
-   (design §2 第 2 条)。
+   (`docs/design-config-v1.md` §4.2 第 5 条)。
 2. **取 body**：截断到 8 KB；先试 JSON 解析, 抽出 `error.type` / `error.code` / `error.message`
    (同一路径覆盖 OpenAI 形、方舟形与 Anthropic 形 `type=error` 包裹)；JSON 失败 (个别网关回纯文本)
    则用原始 body。
 3. **拼匹配文本** = `type + code + message`, 统一转小写。不要只挑一个字段 —— 有的上游关键词只在
    `type` (LiteLLM), 有的只在 `code` (方舟, 其 `type` 常为空串), 有的只在 `message` (group)。
-4. **按 `quota → concurrency → rate → other` 顺序匹配**, 首条命中即止。单条规则语义：
-   先看 `contains`：任一子串命中即定类 (此时不看状态码)；关键词都没命中时, 只有**没写
-   `contains`** 的纯状态码规则才按 `status ∈ 列表` 兜底。
-5. **命中即定动作**：
-   - `quota` → 锁该模型所属的记账组 10min + 整队迁移, 换下一个候选（该组不可重试）
-   - `concurrency` → 并发上限锁 1h（只锁超发试探）, 本笔按普通错误继续走
-   - `rate` / `other` → 通用兜底退避 10s / 20s / 30s, 第 4 次熔断该 `上游/模型` 5min
-   - 全不命中 → 落 `other`, 并记一条未分类样本
+4. **按数组顺序匹配**：`providers[].error` 是从前到后的数组, 第一个命中的类生效。每条规则形如
+   `{ "name": 类名, "codes": [状态码...], "keywords": [关键词...] }`, 类内是「或」——
+   状态码命中 `codes` 里任一, **或**匹配文本出现 `keywords` 里任一, 都归入该类；`codes` 与
+   `keywords` 同时为空则规则无意义, 加载报错。
+5. **命中即定动作**（只有类名与锁种同名才上锁, 见 `docs/design-config-v1.md` §4.6 第 5 条）：
+   - `quota` → 上 `quota` 锁 (时长取响应里解析到的重置时间, 否则 `quota_lock_sec`), 换下一个候选
+     (该候选在锁期内不可重试)；配了 `locks.quota` 就按组放大
+   - `rate` → 上 `rate` 锁 (解析值优先, 否则 `rate_lock_sec`), 换下一个候选；通常把组写成整条 key
+   - `concurrency` → 上 `concurrency` 锁 (时长 `concurrency_lock_sec`), 只锁超发试探, 本笔按普通错误
+     继续走
+   - 其它类名 (`server_internal` 等) 只做分类与日志, 动作走兜底：退避 `retry_backoff_sec` 的第 n 项,
+     连续失败到序列长度即上 `breaker` 锁
+   - 全不命中 → 落兜底, 并记一条未分类样本
 
-## 1.3 状态码使用规矩
+## 1.3 状态码与关键词的用法
 
-1. **关键词优先, 状态码只兜底**：先搜 `contains`, 命中即定类, 与状态码无关 (状态码跨版本漂移);
-   关键词都判不出来时, 只有**没写 `contains`** 的纯状态码规则才生效。给额度档配纯状态码规则
-   要克制：429 这类混用码单凭状态码会误锁整组。
-2. **额度类要放宽状态码**：`{400, 402, 403, 422, 429}` 按上游取子集一起收, 靠关键词区分 ——
-   LiteLLM 的 `budget_exceeded` 历史用过 400 / 422 / 429, 新版权威值是 422 而 USTC 实测 429。
-3. **写了关键词的规则, 状态码列表只作说明**：`403` 在方舟是额度信号 (`AccountOverdueError`),
-   在 ustc 只是模型无权限 (`key_model_access_denied`) —— 靠关键词区分, 不靠状态码。
-4. **空 body 不算命中**：`arkap` 的 `/models` 404、`group` 的部分 404 是空 body, 关键词判不出,
-   又没配纯状态码规则时直接落 `other`。
+1. **类内是「或」, 类间先到先得**：一条规则里 `codes` 与 `keywords` 同权, 任一命中即归入该类；
+   数组靠前的类先判, 命中即止。所以 `codes` 只放这类专属的状态码, 混用码交给 `keywords` 判。
+2. **混用码不进 `codes`**：429 在同一家可能是限流、额度、并发或过载, 写进 `quota.codes` 会让纯限流
+   也锁额度。做法是 `quota` 的 `codes` 只写专属码 (400 / 402 / 403 / 422 按上游取子集), 429 靠
+   `budget_exceeded` 一类关键词命中 —— LiteLLM 的 `budget_exceeded` 历史用过 400 / 422 / 429,
+   新版权威值是 422 而 USTC 实测 429。
+3. **专属码可以只按状态码判**：DeepSeek 的 402 只表示余额不足, 写进 `quota.codes` 即可, 不必等关键词；
+   同理 DeepSeek 的 429 官方口径只表并发, 可以写进 `concurrency.codes`。
+4. **规则按 provider 写, 同一个码逐家不同义**：`403` 在方舟是额度信号 (`AccountOverdueError`),
+   在 ustc 只是模型无权限 (`key_model_access_denied`)。`providers[].error` 逐家配置, 各写各的码。
+5. **空 body 不算命中**：`arkap` 的 `/models` 404、`group` 的部分 404 是空 body, 关键词判不出,
+   状态码又不在任何类的 `codes` 里时直接落兜底。
 
 ## 1.4 字段可信度（按上游选判定依据）
 
@@ -74,23 +82,28 @@
 4. 方舟的 `code` 用**前缀族**写法：`QuotaExceeded` 已覆盖 `QuotaExceeded.AgentPlanQuotaExceeded`,
    `RateLimitExceeded` 已覆盖 `.EndpointRPMExceeded` 等, 不必逐个枚举。
 5. 关键词表宁可短：**分类不了 = 退避 + 记未分类样本**（upstream + status + body 前 200 字）,
-   拿到真实文案再补。误判成额度的代价（锁 10min + 整队迁移）远高于多试一次。
+   拿到真实文案再补。误判成额度的代价 (锁该候选或整组, 再换下一个候选) 远高于多试一次。
 
 ## 1.6 易错点
 
 1. **网关错误 vs 上游错误**：LiteLLM 会把上游错误重包成 `type=throttling_error` + message 含
    `<Provider>Exception`（如 `OpenAIException`）—— 这类是上游限流, 不是网关配额。动作同为退避, 可不区分。
 2. **别用响应里的 `model` 判定或路由**：`group` 回写 `kimi-for-coding`、`arkcp` 回写
-   `deepseek-v4-flash-ga-260731`, 与别名表里的 id 对不上。
-3. **过载类不进三档**：503 `Server Overloaded`、方舟 / Kimi 的 429 `ServerOverloaded` /
-   `RequestBurstTooFast` / `engine_overloaded_error` 既不是并发上限也不是额度 → 通用兜底退避
-   （DeepSeek 的 429 相反, 官方口径就是账号并发超限, 归并发）。
-4. **上游限流 ≠ 并发上限**：只有明确说「并发 / 在途数 / max parallel」的才算 `concurrency`
-   (D17 只在这种情况下锁 1h)；RPM / TPM 类限流走通用兜底。
+   `deepseek-v4-flash-ga-260731`, 与 `models[].name` 里配置的真实模型 id 对不上。
+3. **过载类不归入 `quota` / `rate` / `concurrency` 三类**：503 `Server Overloaded`、方舟 / Kimi 的
+   429 `ServerOverloaded` / `RequestBurstTooFast` / `engine_overloaded_error` 既不是并发上限也不是
+   额度 → 通用兜底退避（DeepSeek 的 429 相反, 官方口径就是账号并发超限, 归并发）。
+4. **上游限流 ≠ 并发上限**：只有明确说「并发 / 在途数 / max parallel」的才算 `concurrency` 类
+   (只有这类才上 `concurrency` 锁)；RPM / TPM 类限流归 `rate` 类或走通用兜底。
 
 ---
 
 # 2. 调研结果列表
+
+> 本节是 2026-10 的实测记录, 事实与日期保持原样。其中「别名表」是旧配置的概念, 该键在配置 v1
+> 已取消：真实模型 id 落在 `models[].name`, 逻辑名与候选顺序落在 `groups`
+> (映射见 `docs/design-config-v1.md` §9.2)。下文引用的 design §4.x 指当时的 `docs/design.md`,
+> 其配置与调度部分已由 `docs/design-config-v1.md` 替代。
 
 ## 2.1 上游身份与错误体形状
 
@@ -298,216 +311,292 @@ LiteLLM 形 / 方舟形 / CLIProxyAPI 形；第五家 `deepseek` 是官方直连
 
 # 3. 示例配置文件
 
-## 3.1 完整形状（v2；`errors` 为本次调研产出）
+## 3.1 完整形状（配置格式 v1）
+
+五张实体表 (`providers` / `api_keys` / `models` / `upstreams` / `groups`) 加 `locks`, 顶层参数
+扁平且时间一律按秒。字段含义与加载校验见 `docs/design-config-v1.md` §3 与 §5。
 
 ```json
 {
   "listen": "127.0.0.1:8787",
   "log_path": "var/requests.jsonl",
-  "timeouts": { "connect_ms": 10000, "response_header_ms": 120000, "stream_idle_ms": 240000 },
-  "gate": {
-    "interval_ms": 500,
-    "sem_wait_ms": 5000,
-    "queue_wait_ms": 10000,
-    "concurrency_lock_ms": 3600000,
-    "quota_lock_ms": 600000,
-    "breaker_lock_ms": 300000,
-    "perf_window_ms": 300000,
-    "lowperf_peak_max": 5,
-    "lowperf_avg_max": 1,
-    "lowperf_rel_max": 0.2,
-    "lowperf_ttfb_max_ms": 30000,
-    "lowperf_lock_ms": 300000,
-    "retry_backoff_ms": [10000, 20000, 30000]
-  },
-  "upstreams": [
-    {
-      "id": "ustc",
+  "connect_sec": 10,
+  "response_header_sec": 120,
+  "stream_idle_sec": 240,
+  "interval_sec": 0.5,
+  "sem_wait_sec": 5,
+  "queue_wait_sec": 10,
+  "concurrency_lock_sec": 3600,
+  "quota_lock_sec": 600,
+  "breaker_lock_sec": 300,
+  "rate_lock_sec": 60,
+  "perf_window_sec": 300,
+  "lowperf_peak_max": 5,
+  "lowperf_avg_max": 1,
+  "lowperf_rel_max": 0.2,
+  "lowperf_ttfb_max_sec": 30,
+  "lowperf_lock_sec": 300,
+  "abort_timeout_sec": 60,
+  "retry_backoff_sec": [10, 20, 30],
+  "sticky_ttl_sec": 300,
+  "probe_enabled": true,
+
+  "quota_lock_group": "quota",
+  "rate_lock_group": "rate",
+
+  "providers": {
+    "ustc": {
+      "name": "ustc",
       "base_url": "https://api.llm.ustc.edu.cn/v1",
-      "auth_header": "Authorization",
-      "key_env": "USTC_API_KEY",
-      "headers": {},
+      "headers": { "Authorization": "Bearer ${key}" },
       "include_usage": true,
-      "errors": {
-        "quota": [
-          {
-            "status": [400, 422, 429],
-            "contains": [
-              "budget_exceeded",
-              "Budget has been exceeded!",
-              "ExceededBudget:",
-              "exceeded budget for model="
-            ]
-          }
-        ],
-        "concurrency": [
-          {
-            "status": [429],
-            "contains": ["Max parallel request limit reached", "max_parallel_requests"]
-          }
-        ],
-        "rate": [
-          {
-            "status": [429],
-            "contains": [
-              "Crossed TPM / RPM / Max Parallel Request Limit",
-              "Rate Limit Handler for rate limit type",
-              "Rate limit exceeded for",
-              "Limit type: requests",
-              "Limit type: tokens",
-              "throttling_error"
-            ]
-          }
-        ]
-      }
+      "error": [
+        {
+          "name": "quota",
+          "codes": [400, 422],
+          "keywords": [
+            "budget_exceeded",
+            "Budget has been exceeded!",
+            "ExceededBudget:",
+            "exceeded budget for model="
+          ]
+        },
+        {
+          "name": "concurrency",
+          "keywords": [
+            "Max parallel request limit reached",
+            "max_parallel_requests"
+          ]
+        },
+        {
+          "name": "rate",
+          "keywords": [
+            "Crossed TPM / RPM / Max Parallel Request Limit",
+            "Rate Limit Handler for rate limit type",
+            "Rate limit exceeded for",
+            "Limit type: requests",
+            "Limit type: tokens",
+            "throttling_error"
+          ]
+        }
+      ]
     },
-    {
-      "id": "arkcp",
+    "arkcp": {
+      "name": "arkcp",
       "base_url": "https://ark.cn-beijing.volces.com/api/coding/v3",
-      "auth_header": "Authorization",
-      "key_env": "ARKCP_API_KEY",
-      "headers": {},
+      "headers": { "Authorization": "Bearer ${key}" },
       "include_usage": true,
-      "errors": {
-        "quota": [
-          {
-            "status": [400, 403, 429],
-            "contains": [
-              "QuotaExceeded",
-              "AgentPlanQuotaExceeded",
-              "DoubaoSearchFreeQuotaExceeded",
-              "SetLimitExceeded",
-              "AccountOverdueError",
-              "ServiceOverdue",
-              "FileQuotaExceeded",
-              "InvalidSubscription"
-            ]
-          }
-        ],
-        "concurrency": [
-          { "status": [429], "contains": ["InflightBatchsizeExceeded"] }
-        ],
-        "rate": [
-          {
-            "status": [429],
-            "contains": [
-              "RateLimitExceeded",
-              "ModelAccountRpmRateLimitExceeded",
-              "ModelAccountTpmRateLimitExceeded",
-              "ModelAccountFlexTpmRateLimitExceeded",
-              "ModelAccountIpmRateLimitExceeded",
-              "APIAccountRpmRateLimitExceeded",
-              "AccountRateLimitExceeded"
-            ]
-          }
-        ]
-      }
+      "error": [
+        {
+          "name": "quota",
+          "codes": [400, 403],
+          "keywords": [
+            "QuotaExceeded",
+            "AgentPlanQuotaExceeded",
+            "DoubaoSearchFreeQuotaExceeded",
+            "SetLimitExceeded",
+            "AccountOverdueError",
+            "ServiceOverdue",
+            "FileQuotaExceeded",
+            "InvalidSubscription"
+          ]
+        },
+        {
+          "name": "concurrency",
+          "keywords": ["InflightBatchsizeExceeded"]
+        },
+        {
+          "name": "rate",
+          "keywords": [
+            "RateLimitExceeded",
+            "ModelAccountRpmRateLimitExceeded",
+            "ModelAccountTpmRateLimitExceeded",
+            "ModelAccountFlexTpmRateLimitExceeded",
+            "ModelAccountIpmRateLimitExceeded",
+            "APIAccountRpmRateLimitExceeded",
+            "AccountRateLimitExceeded"
+          ]
+        }
+      ]
     },
-    {
-      "id": "arkap",
+    "arkap": {
+      "name": "arkap",
       "base_url": "https://ark.cn-beijing.volces.com/api/plan/v3",
-      "auth_header": "Authorization",
-      "key_env": "ARKAP_API_KEY",
-      "headers": {},
+      "headers": { "Authorization": "Bearer ${key}" },
       "include_usage": true,
-      "errors": {
-        "quota": [
-          {
-            "status": [400, 403, 429],
-            "contains": [
-              "QuotaExceeded",
-              "AgentPlanQuotaExceeded",
-              "SetLimitExceeded",
-              "AccountOverdueError",
-              "ServiceOverdue",
-              "InvalidSubscription"
-            ]
-          }
-        ],
-        "concurrency": [
-          { "status": [429], "contains": ["InflightBatchsizeExceeded"] }
-        ],
-        "rate": [
-          {
-            "status": [429],
-            "contains": [
-              "RateLimitExceeded",
-              "ModelAccountRpmRateLimitExceeded",
-              "ModelAccountTpmRateLimitExceeded",
-              "APIAccountRpmRateLimitExceeded",
-              "AccountRateLimitExceeded"
-            ]
-          }
-        ]
-      }
+      "error": [
+        {
+          "name": "quota",
+          "codes": [400, 403],
+          "keywords": [
+            "QuotaExceeded",
+            "AgentPlanQuotaExceeded",
+            "SetLimitExceeded",
+            "AccountOverdueError",
+            "ServiceOverdue",
+            "InvalidSubscription"
+          ]
+        },
+        {
+          "name": "concurrency",
+          "keywords": ["InflightBatchsizeExceeded"]
+        },
+        {
+          "name": "rate",
+          "keywords": [
+            "RateLimitExceeded",
+            "ModelAccountRpmRateLimitExceeded",
+            "ModelAccountTpmRateLimitExceeded",
+            "APIAccountRpmRateLimitExceeded",
+            "AccountRateLimitExceeded"
+          ]
+        }
+      ]
     },
-    {
-      "id": "deepseek",
+    "deepseek": {
+      "name": "deepseek",
       "base_url": "https://api.deepseek.com/v1",
-      "auth_header": "Authorization",
-      "key_env": "DEEPSEEK_API_KEY",
-      "headers": {},
+      "headers": { "Authorization": "Bearer ${key}" },
       "include_usage": true,
-      "errors": {
-        "quota": [
-          {
-            "status": [402],
-            "contains": ["insufficient balance", "insufficient_balance", "余额不足"]
-          }
-        ],
-        "concurrency": [
-          { "status": [429], "contains": ["concurrency", "rate limit"] }
-        ]
-      }
+      "error": [
+        {
+          "name": "quota",
+          "codes": [402],
+          "keywords": ["insufficient balance", "insufficient_balance", "余额不足"]
+        },
+        {
+          "name": "concurrency",
+          "codes": [429],
+          "keywords": ["concurrency", "rate limit"]
+        }
+      ]
     },
-    {
-      "id": "group",
+    "group": {
+      "name": "group",
       "base_url": "<group-base>/v1",
-      "auth_header": "Authorization",
-      "key_env": "GROUP_API_KEY",
-      "headers": {},
+      "headers": { "Authorization": "Bearer ${key}" },
       "include_usage": true,
-      "errors": {
-        "quota": [
-          {
-            "status": [402, 429],
-            "contains": [
-              "user_credits_insufficient",
-              "user_period_limit_exceeded",
-              "insufficient",
-              "usage limit",
-              "credits"
-            ]
-          }
-        ],
-        "concurrency": [],
-        "rate": [
-          {
-            "status": [429],
-            "contains": ["rate_limit_error", "too many requests", "Rate limit reached"]
-          }
-        ]
-      }
+      "error": [
+        {
+          "name": "quota",
+          "codes": [402],
+          "keywords": [
+            "user_credits_insufficient",
+            "user_period_limit_exceeded",
+            "insufficient",
+            "usage limit",
+            "credits"
+          ]
+        },
+        {
+          "name": "rate",
+          "keywords": [
+            "rate_limit_error",
+            "too many requests",
+            "Rate limit reached"
+          ]
+        }
+      ]
     }
-  ],
-  "aliases": {
-    "example-model": [["ustc", "<ustc-real-id>"], ["group", "<group-real-id>"], ["arkcp", "<arkcp-real-id>"]]
+  },
+
+  "api_keys": {
+    "ustc-key": { "name": "ustc-key", "env": "USTC_API_KEY", "rpm_limit": 20, "concurrency": 20 },
+    "group-key": { "name": "group-key", "env": "GROUP_API_KEY" },
+    "arkcp-key": { "name": "arkcp-key", "env": "ARKCP_API_KEY" },
+    "arkap-key": { "name": "arkap-key", "env": "ARKAP_API_KEY" },
+    "deepseek-key": { "name": "deepseek-key", "env": "DEEPSEEK_API_KEY", "rpm_limit": 60, "concurrency": 50 }
+  },
+
+  "models": {
+    "ustc-deepseek-v4-flash": {
+      "name": "<ustc-real-id>",
+      "reasoning": true,
+      "thinking_level_map": { "high": "high" },
+      "context_window": 1000000,
+      "max_tokens": 65536
+    },
+    "group-deepseek-v4-flash": {
+      "name": "<group-real-id>",
+      "reasoning": true,
+      "thinking_level_map": { "high": "high" },
+      "context_window": 1000000,
+      "max_tokens": 65536
+    },
+    "arkcp-deepseek-v4-flash": {
+      "name": "<arkcp-real-id>",
+      "reasoning": true,
+      "thinking_level_map": { "high": "high" },
+      "context_window": 262144,
+      "max_tokens": 131072
+    },
+    "arkap-deepseek-v4-flash": {
+      "name": "<arkap-real-id>",
+      "context_window": 262144,
+      "max_tokens": 131072
+    },
+    "deepseek-deepseek-v4-flash": {
+      "name": "deepseek-v4-flash",
+      "context_window": 65536,
+      "max_tokens": 8192
+    }
+  },
+
+  "upstreams": {
+    "ustc-deepseek-v4-flash": { "provider": "ustc", "key": "ustc-key", "model": "ustc-deepseek-v4-flash" },
+    "group-deepseek-v4-flash": { "provider": "group", "key": "group-key", "model": "group-deepseek-v4-flash" },
+    "arkcp-deepseek-v4-flash": { "provider": "arkcp", "key": "arkcp-key", "model": "arkcp-deepseek-v4-flash" },
+    "arkap-deepseek-v4-flash": { "provider": "arkap", "key": "arkap-key", "model": "arkap-deepseek-v4-flash" },
+    "deepseek-deepseek-v4-flash": { "provider": "deepseek", "key": "deepseek-key", "model": "deepseek-deepseek-v4-flash" }
+  },
+
+  "groups": {
+    "example-model": [
+      "ustc-deepseek-v4-flash",
+      "group-deepseek-v4-flash",
+      "arkcp-deepseek-v4-flash",
+      "arkap-deepseek-v4-flash",
+      "deepseek-deepseek-v4-flash"
+    ]
+  },
+
+  "locks": {
+    "quota": [
+      ["ustc-deepseek-v4-flash", "group-deepseek-v4-flash"],
+      ["arkcp-deepseek-v4-flash", "arkap-deepseek-v4-flash"]
+    ],
+    "rate": [
+      ["ustc(*)/*"],
+      ["group(*)/*"]
+    ]
   }
 }
 ```
 
 ## 3.2 落地约定
 
-1. **类间优先级固定** `quota → concurrency → rate → other`：额度类不可重试, 必须先于限流类判定。
-2. **`rate` 是可选的第四档**：整段删除即走通用兜底退避, 与 design §5.5.2 的 e2 语义一致。
-   建议先删掉观察日志, 确认「限流需要比通用退避更强的动作」再启用。
-3. **`errors` 缺省空表 = 全部走通用兜底**（design §4.8）；`group` 的 `quota` 关键词是弱证据,
-   若求稳可改成 `[]`, 同时在日志里记未分类 4xx/5xx 的 body 截断, 拿到真实文案再补。
-4. 不需要进 `errors` 的关键词（不是「限制」语义）：401 `auth_error` / `token_not_found_in_db` /
+1. **类间顺序先到先得**：`error` 数组按序判定, 命中即止, 建议顺序 `quota → concurrency → rate →
+   其它类名`。额度类不可重试, 必须排在限流类前面。
+2. **混用码不进 `codes`**：上例里 429 一类的混用码只写在 `keywords` 里, `codes` 只留该类专属码
+   (400 / 402 / 403 / 422)。旧配置「配了关键词时状态码列表只作说明」的写法在 v1 不成立：
+   `codes` 与 `keywords` 类内同权, 把 429 写进 `quota.codes` 会让纯限流也锁额度。DeepSeek 是
+   例外, 官方口径 429 只表并发超限, 所以它的 `concurrency` 类直接按 `codes: [429]` 判。
+3. **空类要删掉**：`codes` 与 `keywords` 都为空的规则加载即报错, 旧写法里的 `"concurrency": []`
+   在新格式里直接不写该类；整个 `error` 不写或写 `[]` 才是「全部走通用兜底」。
+4. **`rate` 类是可选的**：不写 `rate` 类即让认不出的限流走通用兜底退避。建议先观察日志,
+   确认「限流需要比通用退避更强的动作」再启用。
+5. **加类不必加锁**：类名只要不叫 `quota` / `rate` / `concurrency` (与锁种同名), 就只做分类与日志,
+   动作走兜底 (退避加熔断)。想给过载、服务端错误单独统计时, 加一条 `server_internal` 类即可。
+6. **锁组按实际额度池写**：`locks.quota` 的每个组是共享同一个额度池的候选集合, 没进组的候选
+   默认按单条 `upstreams` 加锁；`locks.rate` 一般写成 `provider(key)/*`, 即整条 key 一起冷却。
+7. **`group` 的 `quota` 关键词是弱证据**：若求稳可只留 `codes: [402]` 或整类删掉, 同时在日志里
+   记未分类 4xx/5xx 的 body 截断, 拿到真实文案再补。
+8. 不需要进 `error` 的关键词（不是「限制」语义）：401 `auth_error` / `token_not_found_in_db` /
    `Missing API key`；403 `key_model_access_denied`；400 `model_not_found` /
    `unknown provider for model` / `UnsupportedModel` / `Invalid model name passed in`。
 
 ## 3.3 脱敏说明
 
 本文所有 base_url 用占位符或公开厂商域名；真实自建网关地址、账号标识与密钥片段一律不入库,
-以 `config.local.json` 为准（`.gitignore` 已排除）。
+以 `config.local.json` 为准（`.gitignore` 已排除）。配置里的凭据只写环境变量名 (`api_keys[].env`),
+认证头用 `providers[].headers` 的 `Bearer ${key}` 模板, 真 key 只留在环境变量里。

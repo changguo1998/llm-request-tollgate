@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
-# llm-request-tollgate 自测: 对本地假上游跑代理, 按用例断言 (设计 §4.7)。
+# llm-request-tollgate 自测: 对本地假上游跑代理, 按用例断言 (设计 v1 §4)。
 #
 # 用法: test/run_selftest.sh <case|all>
 #   case: alias | keyenv | fallback | fallback-gate | breaker | quota | rotate | ratelimit | usage | usage-report | stream | logging | overhead | responses | hup | reqid
 # 每个用例独立起一个假上游 + 一个代理 (各自端口, 互不干扰)。
+# 配置用 v1 格式: 五张实体表 (providers / api_keys / models / upstreams / groups) 加 locks
+# (设计 §3); 锁默认按候选 (U) 粒度, 要放大才写 locks。状态文件是 gate-state-2.json
+# (version 3, 设计 §8)。凭据只在环境变量里 (api_keys[].env), 真 key 不落盘。
 set -u
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -11,6 +14,14 @@ TMP="$ROOT/test/tmp"
 BIN="$TMP/bin"
 mkdir -p "$TMP" "$BIN"
 export GOCACHE="$ROOT/.cache/gocache"
+
+# 假 key: v1 的凭据只从环境变量读 (api_keys[].env), -check / 起代理 / 热加载都靠它。
+# 同一个配置里多把 key 必须用不同的 env (配置校验第 11 条), 所以按用途分开命名。
+export TG_FAKE_KEY=fake-key        # 主候选 (最常用的那把)
+export TG_DEAD_KEY=dead-key        # 连不上的候选
+export TG_SLOW_KEY=slow-key        # 慢候选 (占并发槽位用)
+export TG_QUOTA_KEY=quota-key      # 一直回额度错误的候选
+export TG_NOUSAGE_KEY=no-usage-key # 不认 include_usage 的候选
 
 PASS=0
 FAIL=0
@@ -56,13 +67,32 @@ wait_code() { # <port> <expected http code for /v1/models>
 start_fake() { # <port> <delay ms>
     "$BIN/fakeupstream" -addr "127.0.0.1:$1" -delay "$2" > "$TMP/fake-$1.log" 2>&1 &
     PROCS+=("$!")
-    if wait_code "$1" 200; then pass "fake upstream up on $1"; else fail "fake upstream not ready on $1"; fi
+    if wait_code "$1" 200; then
+        pass "fake upstream up on $1"
+    else
+        fail "fake upstream not ready on $1"
+        say "  假上游日志: $(tail -n 3 "$TMP/fake-$1.log" 2> /dev/null | tr '\n' ' ')"
+    fi
 }
 
 start_proxy() { # <port> <config>
+    # 每个用例都从干净的状态文件起跑: v1 的并发上限与锁会落盘到配置的日志同目录
+    # (gate-state-2.json), 上一个用例 / 上一轮运行留下的上限与锁不该影响本用例
+    # (落盘与恢复的行为由 quota 与 rotate 用例断言)。
+    local log_path state
+    log_path=$(jq -r '.log_path // empty' "$2" 2> /dev/null)
+    if [ -n "$log_path" ]; then
+        state="$(dirname "$log_path")/gate-state-2.json"
+        rm -f "$state" "$state.tmp"
+    fi
     "$BIN/tollgate" -config "$2" > "$TMP/proxy-$1.log" 2>&1 &
     PROCS+=("$!")
-    if wait_code "$1" 200; then pass "proxy up on $1"; else fail "proxy not ready on $1"; fi
+    if wait_code "$1" 200; then
+        pass "proxy up on $1"
+    else
+        fail "proxy not ready on $1"
+        say "  代理日志: $(tail -n 5 "$TMP/proxy-$1.log" 2> /dev/null | tr '\n' ' ')"
+    fi
 }
 
 # start_slow: 起一个"睡够再回 200"的假上游 (多线程, 能同时接住多笔), 用来把并发槽位占住。
@@ -104,29 +134,45 @@ PYSRV
 # ms2sec: 毫秒 -> 秒 (小数), 供扁平 _sec 配置键用。
 ms2sec() { awk -v m="$1" 'BEGIN{printf "%g", m/1000}'; }
 
-# gen_config1: 单上游 v2 配置。参数: 输出文件 监听端口 日志 假上游端口 上游id
-#   include_usage interval_ms sem_wait_ms queue_wait_ms 逻辑模型名 [gate 里的额外字段]
-# 门控是全局的 (设计 §5.5.4): 节拍与等待都在这里给, 锁时长与退避序列取测试用的小值。
-# 时间为扁平 _sec 键 (可小数), 参数仍按毫秒传, 经 ms2sec 转秒。
-# 逻辑名写在 models[].alias 上 (顶层 aliases 键已废弃, 代理加载后自行重建候选表)。
+# gen_config1: 单候选 v1 配置。参数:
+#   输出文件 监听端口 日志 假上游端口 逻辑名 include_usage interval_ms sem_wait_ms queue_wait_ms U键
+# 身份固定为 provider p1 / key k1 (env TG_FAKE_KEY) / model m1 (真实名 deepseek-v4.1-flash),
+# 逻辑名就是 groups 的键 (v1 只有 groups 的键对外可见, 设计 §3.6); 锁按默认粒度落在该候选上。
+# 门控是全局的 (设计 §4.3): 节拍与等待按毫秒传, 经 ms2sec 转秒; 锁时长与退避序列取测试小值。
+# 认证头由 providers[].headers 的 ${key} 模板给出 (设计 §4.9), 不写明文 key。
 gen_config1() {
-    local extra="${11:-}" gate
-    gate="\"interval_sec\": $(ms2sec "${7}"), \"sem_wait_sec\": $(ms2sec "${8}"), \"queue_wait_sec\": $(ms2sec "${9}")"
-    gate="$gate, \"concurrency_lock_sec\": $(ms2sec 800), \"quota_lock_sec\": $(ms2sec 2000), \"breaker_lock_sec\": $(ms2sec 3000)"
-    gate="$gate, \"retry_backoff_sec\": [0.01, 0.02, 0.03]"
-    [ -n "$extra" ] && gate="$gate, $extra"
-    cat > "$1" << EOF
+    local out=$1 port=$2 log=$3 fake=$4 logical=$5 iu=$6
+    local ims=$7 sms=$8 qms=$9 uk=${10}
+    cat > "$out" << EOF
 {
-  "listen": "127.0.0.1:$2",
-  "log_path": "$3",
+  "listen": "127.0.0.1:$port",
+  "log_path": "$log",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  $gate,
-  "upstreams": [
-    { "id": "$5", "base_url": "http://127.0.0.1:$4/v1", "auth_header": "Authorization", "key": "fake-key", "headers": {}, "include_usage": $6,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "${10}" } ] }
-  ]
+  "interval_sec": $(ms2sec "$ims"), "sem_wait_sec": $(ms2sec "$sms"), "queue_wait_sec": $(ms2sec "$qms"),
+  "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "rate_lock_sec": 2.0,
+  "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p1": { "name": "provider-1", "base_url": "http://127.0.0.1:$fake/v1",
+            "headers": { "Authorization": "Bearer \${key}" }, "include_usage": $iu }
+  },
+  "api_keys": { "k1": { "name": "key-1", "env": "TG_FAKE_KEY" } },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": { "$uk": { "provider": "p1", "key": "k1", "model": "m1" } },
+  "groups": { "$logical": ["$uk"] }
 }
 EOF
+}
+
+# state_locks: 从 gate-state-2.json 里挑某锁种的记录, 每行一个 upstream 键 (组锁会列出全部成员)。
+state_locks() { jq -r --arg k "$2" '.locks[]? | select(.kind == $k) | .upstream' "$1" 2> /dev/null; }
+
+# state_cap: 取调度单元 (provider/key) 的并发上限; 没有该单元时打印空。
+state_cap() { jq -r --arg k "$2" '.caps[$k] // empty' "$1" 2> /dev/null; }
+
+# state_brief: 状态文件的关键字段, 断言失败时拼进诊断输出。
+state_brief() {
+    jq -c '{version, locks: [.locks[]? | {kind, upstream, trigger, reason, patterns}], caps}' "$1" 2> /dev/null ||
+        printf '(读不到 %s)' "$1"
 }
 
 post() { # <proxy_port> <body> -> 打印状态码, 响应体到 $TMP/resp.txt
@@ -153,7 +199,7 @@ case_alias() {
     say "=== alias (白名单 404) ==="
     local LOG="$TMP/log-alias.jsonl"
     rm -f "$LOG"
-    gen_config1 "$TMP/cfg-alias.json" 18800 "$LOG" 19001 fu true 20 400 400 test-model
+    gen_config1 "$TMP/cfg-alias.json" 18800 "$LOG" 19001 test-model true 20 400 400 u1
     start_fake 19001 20
     start_proxy 18800 "$TMP/cfg-alias.json"
 
@@ -167,7 +213,7 @@ case_alias() {
     [ "$code" = "200" ] && pass "/v1/models -> 200 (O5)" || fail "/v1/models -> $code"
     grep -q '"test-model"' "$TMP/resp.txt" && pass "/v1/models 含逻辑名 test-model" || fail "/v1/models 缺 test-model"
 
-    # 认证头 scheme: Authorization 缺省带 "Bearer " 前缀 (key_prefix 可覆盖)。
+    # 认证头: providers[].headers 的 ${key} 模板换成本候选的真 key (设计 §4.9)。
     curl -s -D "$TMP/hdr-auth.txt" -o /dev/null -X POST "http://127.0.0.1:18800/v1/chat/completions" \
         -H 'Content-Type: application/json' -H 'Authorization: Bearer client-key' \
         -d '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
@@ -183,11 +229,15 @@ case_keyenv() {
   "listen": "127.0.0.1:18812",
   "log_path": "$TMP/log-keyenv.jsonl",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "fu", "base_url": "http://127.0.0.1:19012/v1", "auth_header": "Authorization", "key_env": "TG_TEST_KEY", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "test-model" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p1": { "name": "provider-1", "base_url": "http://127.0.0.1:19012/v1",
+            "headers": { "Authorization": "Bearer \${key}" } }
+  },
+  "api_keys": { "k1": { "name": "key-1", "env": "TG_TEST_KEY" } },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": { "u1": { "provider": "p1", "key": "k1", "model": "m1" } },
+  "groups": { "test-model": ["u1"] }
 }
 EOF
     if env -u TG_TEST_KEY "$BIN/tollgate" -config "$CFG" -check > /dev/null 2>&1; then
@@ -211,28 +261,41 @@ case_fallback() {
   "listen": "127.0.0.1:18813",
   "log_path": "$LOG",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 5.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "dead", "base_url": "http://127.0.0.1:19999/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "test-model" }, { "id": "onlydead-real", "alias": "onlydead-model" } ] },
-    { "id": "fu", "base_url": "http://127.0.0.1:19013/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "test-model" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 5.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p-dead": { "name": "dead", "base_url": "http://127.0.0.1:19999/v1",
+                "headers": { "Authorization": "Bearer \${key}" } },
+    "p-fu": { "name": "fu", "base_url": "http://127.0.0.1:19013/v1",
+              "headers": { "Authorization": "Bearer \${key}" } }
+  },
+  "api_keys": {
+    "k-dead": { "name": "key-dead", "env": "TG_DEAD_KEY" },
+    "k-fu": { "name": "key-fu", "env": "TG_FAKE_KEY" }
+  },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": {
+    "u-dead": { "provider": "p-dead", "key": "k-dead", "model": "m1" },
+    "u-fu": { "provider": "p-fu", "key": "k-fu", "model": "m1" }
+  },
+  "groups": {
+    "test-model": ["u-dead", "u-fu"],
+    "onlydead-model": ["u-dead"]
+  }
 }
 EOF
     start_fake 19013 20
     start_proxy 18813 "$TMP/cfg-fb.json"
 
-    # dead 上游端口无人监听: 传输失败按通用兜底退避重试同一候选 (设计 §5.5.1 e2),
-    # 第 4 次进熔断锁 5s, 整条请求于是落到下一个候选 fu。
+    # dead 候选的端口无人监听: 传输失败按通用兜底退避重试同一候选 (设计 §4.5),
+    # 第 4 次进熔断锁 5s, 整条请求于是落到候选链的下一个 u-fu。
     local code fb
     code=$(post 18813 '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}')
     [ "$code" = "200" ] && pass "dead->fu 切换后 200" || fail "fallback -> $code"
-    fb=$(jq -r 'select(.upstream=="fu" and .status==200) | .fallbacks' "$LOG" | tail -1)
-    [ "${fb:-0}" -ge 1 ] && pass "日志记 upstream=fu, fallbacks=$fb" || fail "fallback 日志不对"
+    fb=$(jq -r 'select(.upstream=="u-fu" and .status==200) | .fallbacks' "$LOG" | tail -1)
+    [ "${fb:-0}" -ge 1 ] && pass "日志记 upstream=u-fu, fallbacks=$fb" || fail "fallback 日志不对"
 
     # 唯一候选在锁里 / 排队超时: 请求根本没发出去, 合成 429 说明原因 (不是 502)。
-    # 第一笔: dead 传输失败退避重试到熔断, 请求内部撞锁 -> 429 (rate_limit_error)。
+    # 第一笔: u-dead 传输失败退避重试到熔断, 请求内部撞锁 -> 429 (rate_limit_error)。
     code=$(post 18813 '{"model":"onlydead-model","messages":[{"role":"user","content":"hi"}]}')
     [ "$code" = "429" ] && pass "唯一候选熔断 -> 合成 429" || fail "allfail -> $code (want 429)"
     # 第二笔: 候选已在熔断锁里 -> 429 + upstream_locked (锁内跳过, 无传输错误可透传)。
@@ -246,8 +309,7 @@ EOF
 
 # fallback 换到另一个上游/模型后, 新候选要重新排它自己的队 (F4), 而不是拿前一个
 # 候选的槽位直接发; 同时验证前一个候选的槽位已归还 (不然两个上游会互等成死锁)。
-# v2 闸门: 拿不到发送资格就换下一个候选; 候选链试完仍拿不到 -> 合成 429 (F3/F4 的 v2 形态)。
-# v2 闸门: 拿不到发送资格就换下一个候选; 候选链试完仍拿不到 -> 合成 429 (F3/F4 的 v2 形态)。
+# 闸门: 拿不到发送资格就换下一个候选; 候选链试完仍拿不到 -> 合成 429 (F3/F4)。
 case_fallback_gate() {
     say "=== 闸门: 被锁的候选换下一个 + 并发满时的超发试探与挡下 ==="
     local LOG="$TMP/log-fbg.jsonl"
@@ -257,27 +319,42 @@ case_fallback_gate() {
   "listen": "127.0.0.1:18816",
   "log_path": "$LOG",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.15, "queue_wait_sec": 0.15, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 5.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "dead", "base_url": "http://127.0.0.1:19999/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "fbg-model" } ] },
-    { "id": "fu", "base_url": "http://127.0.0.1:19016/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "fbg-model" } ] },
-    { "id": "slow", "base_url": "http://127.0.0.1:19996/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "slow-model" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.15, "queue_wait_sec": 0.15, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 5.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p-dead": { "name": "dead", "base_url": "http://127.0.0.1:19999/v1",
+                "headers": { "Authorization": "Bearer \${key}" } },
+    "p-fu": { "name": "fu", "base_url": "http://127.0.0.1:19016/v1",
+              "headers": { "Authorization": "Bearer \${key}" } },
+    "p-slow": { "name": "slow", "base_url": "http://127.0.0.1:19996/v1",
+                "headers": { "Authorization": "Bearer \${key}" } }
+  },
+  "api_keys": {
+    "k-dead": { "name": "key-dead", "env": "TG_DEAD_KEY" },
+    "k-fu": { "name": "key-fu", "env": "TG_FAKE_KEY" },
+    "k-slow": { "name": "key-slow", "env": "TG_SLOW_KEY" }
+  },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": {
+    "u-dead": { "provider": "p-dead", "key": "k-dead", "model": "m1" },
+    "u-fu": { "provider": "p-fu", "key": "k-fu", "model": "m1" },
+    "u-slow": { "provider": "p-slow", "key": "k-slow", "model": "m1" }
+  },
+  "groups": {
+    "fbg-model": ["u-dead", "u-fu"],
+    "slow-model": ["u-slow"]
+  }
 }
 EOF
     start_fake 19016 20
     start_slow 19996 2 "$TMP/fbg-slow-count.txt" || fail "慢上游未就绪"
     start_proxy 18816 "$TMP/cfg-fbg.json"
 
-    # A: dead 一直传输失败 -> 退避重试到熔断, 候选被锁后请求落到 fu。
+    # A: u-dead 一直传输失败 -> 退避重试到熔断, 候选被锁后请求落到下一个候选 u-fu。
     local code up
     code=$(post 18816 '{"model":"fbg-model","messages":[{"role":"user","content":"hi"}]}')
     [ "$code" = "200" ] && pass "被锁的候选换下一个 -> 200" || fail "fallback -> $code"
     up=$(jq -r 'select(.status==200) | .upstream' "$LOG" | tail -1)
-    [ "$up" = "fu" ] && pass "最终由 fu 服务" || fail "落到了 $up"
+    [ "$up" = "u-fu" ] && pass "最终由 u-fu 服务" || fail "落到了 $up"
 
     # B: 并发上限起点 1: 一笔占槽位 + 一笔超发试探都在飞, 第三笔等信号量超时被挡下。
     local BODY='{"model":"slow-model","messages":[{"role":"user","content":"hi"}]}'
@@ -338,7 +415,7 @@ PYSRV
         fi
         sleep 0.05
     done
-    gen_config1 "$TMP/cfg-br.json" 18810 "$LOG" 19991 flaky true 20 200 200 br-model
+    gen_config1 "$TMP/cfg-br.json" 18810 "$LOG" 19991 br-model true 20 200 200 u-flaky
     start_proxy 18810 "$TMP/cfg-br.json"
 
     # 一笔请求: 前 4 次都 503 (每次失败后退避重试同一候选), 第 4 次进熔断。
@@ -360,12 +437,13 @@ PYSRV
     [ "$code" = "200" ] && pass "锁到期后恢复 200" || fail "恢复后 -> $code"
 }
 
-# 额度限制 (设计 §5.5.2): 每个上游自己配「状态码 + body 关键词」规则, 命中就锁该候选
-# 并把排队请求迁移到下一个候选; 锁落盘, 重启仍生效。
+# 额度限制 (设计 §4.6 / §4.7): provider 自己配「状态码 + body 关键词」的 error 规则, 命中
+# 就上 quota 锁 (按 locks.quota 的组放大) 并把排队请求迁移到下一个候选; 锁落盘, 重启仍生效。
 case_quota() {
     say "=== quota (错误分类规则 -> 锁候选 + 排队迁移) ==="
     local D="$TMP/quota"
     local LOG="$D/log.jsonl"
+    local STATE="$D/gate-state-2.json"
     rm -rf "$D"
     mkdir -p "$D"
     rm -f "$TMP/q-count.txt"
@@ -399,45 +477,74 @@ PYSRV
         fi
         sleep 0.05
     done
+    # u-quota 与 u-quota-2 同 provider 同 key、不同模型: 它们进 locks.quota 的同一个组,
+    # 命中额度时整组一起锁 (组锁展开成两条记录, 触发成员标 trigger, 原始写法记 patterns)。
     cat > "$TMP/cfg-quota.json" << EOF
 {
   "listen": "127.0.0.1:18814",
   "log_path": "$LOG",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "quota", "base_url": "http://127.0.0.1:19994/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "errors": { "quota": [ { "status": [402, 429], "contains": ["insufficient balance"] } ] },
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "q-model" } ] },
-    { "id": "fu", "base_url": "http://127.0.0.1:19014/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "q-model" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p-quota": { "name": "quota", "base_url": "http://127.0.0.1:19994/v1",
+                 "headers": { "Authorization": "Bearer \${key}" },
+                 "error": [ { "name": "quota", "codes": [402, 429], "keywords": ["insufficient balance"] } ] },
+    "p-fu": { "name": "fu", "base_url": "http://127.0.0.1:19014/v1",
+              "headers": { "Authorization": "Bearer \${key}" } }
+  },
+  "api_keys": {
+    "k-quota": { "name": "key-quota", "env": "TG_QUOTA_KEY" },
+    "k-fu": { "name": "key-fu", "env": "TG_FAKE_KEY" }
+  },
+  "models": {
+    "m1": { "name": "deepseek-v4.1-flash" },
+    "m2": { "name": "model-name-2" }
+  },
+  "upstreams": {
+    "u-quota": { "provider": "p-quota", "key": "k-quota", "model": "m1" },
+    "u-quota-2": { "provider": "p-quota", "key": "k-quota", "model": "m2" },
+    "u-fu": { "provider": "p-fu", "key": "k-fu", "model": "m1" }
+  },
+  "groups": { "q-model": ["u-quota", "u-fu"] },
+  "locks": { "quota": [ ["u-quota", "u-quota-2"] ] },
+  "quota_lock_group": "quota"
 }
 EOF
     start_fake 19014 20
     start_proxy 18814 "$TMP/cfg-quota.json"
 
-    # 第一笔: quota 上游回 429 且关键词命中 -> 锁 2s + 排队迁移, 这一笔改由 fu 服务。
+    # 第一笔: u-quota 回 429 且关键词命中 -> 锁 2s + 排队迁移, 这一笔改由 u-fu 服务。
     local code up
     code=$(post 18814 '{"model":"q-model","messages":[{"role":"user","content":"hi"}]}')
     [ "$code" = "200" ] && pass "额度限制命中后迁移到下一个候选 -> 200" || fail "迁移后 -> $code"
     up=$(jq -r 'select(.status==200) | .upstream' "$LOG" | tail -1)
-    [ "$up" = "fu" ] && pass "最终由 fu 服务" || fail "落到了 $up"
-    [ "$(cat "$TMP/q-count.txt")" = "1" ] && pass "quota 上游只被调用 1 次 (没退避重试)" || fail "quota 计数=$(cat "$TMP/q-count.txt")"
-    jq -e '.locks.quota.reason == "quota"' "$D/gate-state.json" > /dev/null 2>&1 &&
-        pass "锁状态落盘 (gate-state.json reason=quota)" || fail "锁未落盘"
+    [ "$up" = "u-fu" ] && pass "最终由 u-fu 服务" || fail "落到了 $up"
+    [ "$(cat "$TMP/q-count.txt")" = "1" ] && pass "quota 候选只被调用 1 次 (没退避重试)" || fail "quota 计数=$(cat "$TMP/q-count.txt")"
 
-    # 第二笔: quota 在锁内 -> 粘性偏好已迁到 fu (D25), 直接走 fu:
-    # 既不再真发 quota (计数仍 1), 也不再撞它的锁 (lock_skips=0, fallbacks=0)。
+    # 状态文件: gate-state-2.json 是 version 3 的三块结构 (锁数组 / caps / perf, 设计 §8)。
+    [ "$(jq -r '.version' "$STATE" 2> /dev/null)" = "3" ] &&
+        pass "状态文件 gate-state-2.json 版本 3" || fail "状态文件版本不对: $(state_brief "$STATE")"
+    [ "$(state_locks "$STATE" quota | sort | tr '\n' ' ')" = "u-quota u-quota-2 " ] &&
+        pass "组锁落盘 (locks: kind=quota 展开到 u-quota 与 u-quota-2)" ||
+        fail "组锁未落盘: $(state_brief "$STATE")"
+    jq -e '[.locks[] | select(.kind == "quota")] | (map(select(.upstream == "u-quota" and .trigger == true)) | length) == 1
+           and (map(select(.upstream == "u-quota-2" and (.trigger // false) == false)) | length) == 1
+           and (map(.patterns // []) | unique) == [["u-quota", "u-quota-2"]]' "$STATE" > /dev/null 2>&1 &&
+        pass "组锁记 trigger 与 patterns (触发成员 + 组的原始写法)" || fail "组锁字段不对: $(state_brief "$STATE")"
+    [ "$(state_cap "$STATE" 'p-quota/k-quota')" = "1" ] &&
+        pass "并发上限落盘 (caps: p-quota/k-quota=1)" || fail "caps 缺调度单元: $(state_brief "$STATE")"
+
+    # 第二笔: u-quota 在锁内 -> 粘性偏好已迁到 u-fu (D25), 直接走 u-fu:
+    # 既不再真发 u-quota (计数仍 1), 也不再撞它的锁 (lock_skips=0, fallbacks=0)。
     code=$(post 18814 '{"model":"q-model","messages":[{"role":"user","content":"hi"}]}')
-    [ "$code" = "200" ] && pass "锁内仍由 fu 服务 200" || fail "第二笔 -> $code"
-    [ "$(cat "$TMP/q-count.txt")" = "1" ] && pass "锁内未再调用 quota 上游" || fail "锁内又发了"
+    [ "$code" = "200" ] && pass "锁内仍由 u-fu 服务 200" || fail "第二笔 -> $code"
+    [ "$(cat "$TMP/q-count.txt")" = "1" ] && pass "锁内未再调用 quota 候选" || fail "锁内又发了"
     lk=$(jq -r 'select(.status==200) | .lock_skips' "$LOG" | tail -1)
     # lock_skips=0 时字段被 omitempty 省掉 (jq 得 null), 两种都算没撞锁。
     [ "${lk:-0}" = "0" ] || [ "$lk" = "null" ] &&
-        pass "粘性: 已迁到 fu, 不再撞 quota 的锁 (lock_skips=0)" || fail "lock_skips=$lk"
+        pass "粘性: 已迁到 u-fu, 不再撞 u-quota 的锁 (lock_skips=0)" || fail "lock_skips=$lk"
     up=$(jq -r 'select(.status==200) | .upstream' "$LOG" | tail -1)
-    [ "$up" = "fu" ] && pass "第二笔直连 fu" || fail "第二笔落到了 $up"
+    [ "$up" = "u-fu" ] && pass "第二笔直连 u-fu" || fail "第二笔落到了 $up"
 }
 
 case_rotate() {
@@ -452,8 +559,8 @@ case_rotate() {
     mkdir -p "$D"
     # 既有归档 (同名) 不能被覆盖; 上一段日志应落到 -1 序号。
     echo '{"marker":"decoy"}' > "$DECOY"
-    # 昨天那段日志: 50 token 记在 limited 上游 (汇总要跨归档读到它)
-    printf '{"ts":"%s","logical":"only","upstream":"limited","model":"deepseek-v4.1-flash","usage":{"prompt":20,"completion":30,"total":50},"missing_usage":false}\n' \
+    # 昨天那段日志: 50 token 记在 u-limited 候选上 (汇总要跨归档读到它)
+    printf '{"ts":"%s","logical":"only","upstream":"u-limited","model":"deepseek-v4.1-flash","usage":{"prompt":20,"completion":30,"total":50},"missing_usage":false}\n' \
         "$(python3 -c "import datetime;print(datetime.datetime.now(datetime.timezone.utc).isoformat())")" > "$LOG"
     # mtime 拨到昨天 23:50: 模拟"昨天写的日志, 今天启动代理"。
     touch -d 'yesterday 23:50' "$LOG"
@@ -494,11 +601,15 @@ PYSRV
   "listen": "127.0.0.1:18840",
   "log_path": "$LOG",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.2, "queue_wait_sec": 0.2, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "limited", "base_url": "http://127.0.0.1:19995/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "only" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.2, "queue_wait_sec": 0.2, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p-limited": { "name": "limited", "base_url": "http://127.0.0.1:19995/v1",
+                   "headers": { "Authorization": "Bearer \${key}" } }
+  },
+  "api_keys": { "k-limited": { "name": "key-limited", "env": "TG_FAKE_KEY" } },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": { "u-limited": { "provider": "p-limited", "key": "k-limited", "model": "m1" } },
+  "groups": { "only": ["u-limited"] }
 }
 EOF
     start_proxy 18840 "$TMP/cfg-rotate.json"
@@ -519,7 +630,7 @@ EOF
         fail "归档未计入汇总"
     fi
 
-    # v2: 上游 429 走通用兜底 -> 退避重试到第 4 次熔断, 该笔透传 429。
+    # 429 没有匹配的报错类 -> 走通用兜底: 退避重试到第 4 次熔断, 该笔透传 429。
     local code
     code=$(curl -s -o "$TMP/resp.txt" -w '%{http_code}' \
         -X POST "http://127.0.0.1:18840/v1/chat/completions" \
@@ -527,15 +638,16 @@ EOF
         -d '{"model":"only","messages":[{"role":"user","content":"hi"}]}')
     [ "$code" = "429" ] && pass "唯一候选 429 原样透传" || fail "429 透传 -> $code"
     [ "$(cat "$TMP/rot-count.txt")" = "4" ] && pass "退避重试到第 4 次后熔断 (计数 4)" || fail "计数=$(cat "$TMP/rot-count.txt")"
-    jq -e '.locks["limited/deepseek-v4.1-flash"].reason == "breaker"' "$D/gate-state.json" > /dev/null 2>&1 &&
-        pass "熔断锁落盘 (gate-state.json)" || fail "熔断锁未落盘"
+    jq -e --arg u u-limited 'any(.locks[]?; .kind == "breaker" and .upstream == $u)' "$D/gate-state-2.json" > /dev/null 2>&1 &&
+        pass "熔断锁落盘 (gate-state-2.json: kind=breaker upstream=u-limited)" ||
+        fail "熔断锁未落盘: $(state_brief "$D/gate-state-2.json")"
 }
 
 case_stream() {
     say "=== stream (SSE 逐块透传 + 工具调用/思考块 + F6) ==="
     local LOG="$TMP/log-stream.jsonl"
     rm -f "$LOG"
-    gen_config1 "$TMP/cfg-stream.json" 18802 "$LOG" 19002 fu true 20 400 400 test-model
+    gen_config1 "$TMP/cfg-stream.json" 18802 "$LOG" 19002 test-model true 20 400 400 u1
     start_fake 19002 150
     start_proxy 18802 "$TMP/cfg-stream.json"
 
@@ -577,18 +689,30 @@ case_usage() {
     say "=== usage (include_usage 注入 + 提取 + F7 兜底) ==="
     local LOG="$TMP/log-usage.jsonl"
     rm -f "$LOG"
+    # 两个 provider 共用同一个假上游端口, 差别只在 include_usage (它挂在 provider 上),
+    # 所以各自一把 key (一把 key 只能隶属一个 provider) 与一个候选 (U)。
     cat > "$TMP/cfg-usage.json" << EOF
 {
   "listen": "127.0.0.1:18803",
   "log_path": "$LOG",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "fu", "base_url": "http://127.0.0.1:19003/v1", "auth_header": "Authorization", "key": "k1", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "test-model" } ] },
-    { "id": "fnu", "base_url": "http://127.0.0.1:19003/v1", "auth_header": "Authorization", "key": "k2", "headers": {}, "include_usage": false,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "no-usage-model" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.4, "queue_wait_sec": 0.4, "concurrency_lock_sec": 0.8, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p-fu": { "name": "fu", "base_url": "http://127.0.0.1:19003/v1",
+              "headers": { "Authorization": "Bearer \${key}" }, "include_usage": true },
+    "p-fnu": { "name": "fnu", "base_url": "http://127.0.0.1:19003/v1",
+               "headers": { "Authorization": "Bearer \${key}" }, "include_usage": false }
+  },
+  "api_keys": {
+    "k-fu": { "name": "key-fu", "env": "TG_FAKE_KEY" },
+    "k-fnu": { "name": "key-fnu", "env": "TG_NOUSAGE_KEY" }
+  },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": {
+    "u-fu": { "provider": "p-fu", "key": "k-fu", "model": "m1" },
+    "u-fnu": { "provider": "p-fnu", "key": "k-fnu", "model": "m1" }
+  },
+  "groups": { "test-model": ["u-fu"], "no-usage-model": ["u-fnu"] }
 }
 EOF
     start_fake 19003 20
@@ -606,7 +730,7 @@ EOF
     grep -q '"usage":{"prompt":7,"completion":42,"total":49}' "$LOG" &&
         pass "日志 usage 与上游一致" || fail "日志 usage 不一致"
 
-    # 2) 流式走 include_usage=false 的上游 -> 无 usage, 按字符口径兜底:
+    # 2) 流式走 include_usage=false 的候选 -> 无 usage, 按字符口径兜底:
     #    思考块 "thinking step one" (17 字符 -> 5) + "Hello " (6 -> 2) + "world!" (6 -> 2)
     #    + 工具调用 name "get_weather" (11 -> 3) + arguments (18 -> 5), 合计 17
     post_stream 18803 '{"model":"no-usage-model","messages":[{"role":"user","content":"hi"}],"stream":true}' > /dev/null
@@ -615,16 +739,16 @@ EOF
     else
         pass "no-usage 上游无 usage chunk"
     fi
-    grep '"upstream":"fnu"' "$LOG" | tail -1 | grep -q '"usage":{"prompt":0,"completion":17,"total":17}' &&
+    grep '"upstream":"u-fnu"' "$LOG" | tail -1 | grep -q '"usage":{"prompt":0,"completion":17,"total":17}' &&
         pass "字符口径兜底估算 completion=17 (含工具调用)" || fail "兜底估算缺失或数值不对"
-    grep '"upstream":"fnu"' "$LOG" | tail -1 | grep -q '"missing_usage":true' &&
+    grep '"upstream":"u-fnu"' "$LOG" | tail -1 | grep -q '"missing_usage":true' &&
         pass "missing_usage 计数" || fail "missing_usage 未记"
 
     # 3) 非流式 -> 响应体 usage + 日志一致
     post 18803 '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}' > /dev/null
     tu=$(jq -r '.usage.total_tokens // empty' "$TMP/resp.txt")
     [ "$tu" = "49" ] && pass "非流式 usage 提取 total=49" || fail "非流式 usage=$tu"
-    grep '"upstream":"fu"' "$LOG" | tail -1 | grep -q '"usage":{"prompt":7,"completion":42,"total":49}' &&
+    grep '"upstream":"u-fu"' "$LOG" | tail -1 | grep -q '"usage":{"prompt":7,"completion":42,"total":49}' &&
         pass "非流式日志 usage 一致" || fail "非流式日志 usage 不一致"
     # O9: 非流响应 model 改回逻辑名。
     m=$(jq -r '.model' "$TMP/resp.txt")
@@ -634,7 +758,7 @@ EOF
     curl -s -o /dev/null -X POST "http://127.0.0.1:18803/v1/chat/completions" \
         -H 'Content-Type: application/json' -H 'Authorization: Bearer dummy' -H 'X-Fake-Cached: 5' \
         -d '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}'
-    grep '"upstream":"fu"' "$LOG" | tail -1 | grep -q '"cached":5' &&
+    grep '"upstream":"u-fu"' "$LOG" | tail -1 | grep -q '"cached":5' &&
         pass "缓存命中 token 记入日志 (cached=5)" || fail "cached 未记入日志"
 }
 
@@ -668,7 +792,7 @@ case_ratelimit_min() {
     local LOG="$TMP/log-rl.jsonl"
     rm -f "$LOG"
     # 节拍 600ms, 信号量给足: 卡住的只可能是节拍。
-    gen_config1 "$TMP/cfg-rl.json" 18804 "$LOG" 19004 rl true 600 2000 2000 rl-model
+    gen_config1 "$TMP/cfg-rl.json" 18804 "$LOG" 19004 rl-model true 600 2000 2000 u-rl
     start_fake 19004 20
     start_proxy 18804 "$TMP/cfg-rl.json"
 
@@ -684,10 +808,10 @@ case_ratelimit_min() {
     else
         fail "节拍未生效 ($tt)"
     fi
-    grep '"upstream":"rl"' "$LOG" | grep -q '"queued":true' &&
+    grep '"upstream":"u-rl"' "$LOG" | grep -q '"queued":true' &&
         pass "等待记账 queued:true" || fail "无等待记录"
     local qms
-    qms=$(jq -r 'select(.upstream=="rl") | .queue_ms' "$LOG" | tail -1)
+    qms=$(jq -r 'select(.upstream=="u-rl") | .queue_ms' "$LOG" | tail -1)
     python3 -c "import sys; sys.exit(0 if ${qms:-0} >= 400 else 1)" &&
         pass "queue_ms=${qms}ms (记下等节拍的时长)" || fail "queue_ms=$qms 未记"
 }
@@ -704,11 +828,15 @@ case_ratelimit_429() {
   "listen": "127.0.0.1:18805",
   "log_path": "$LOG",
   "connect_sec": 1.0, "response_header_sec": 5.0, "stream_idle_sec": 3.0,
-  "interval_sec": 0.02, "sem_wait_sec": 0.15, "queue_wait_sec": 0.15, "concurrency_lock_sec": 2.0, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
-  "upstreams": [
-    { "id": "slow", "base_url": "http://127.0.0.1:19997/v1", "auth_header": "Authorization", "key": "k", "headers": {}, "include_usage": true,
-      "models": [ { "id": "deepseek-v4.1-flash", "alias": "rl-model" } ] }
-  ]
+  "interval_sec": 0.02, "sem_wait_sec": 0.15, "queue_wait_sec": 0.15, "concurrency_lock_sec": 2.0, "quota_lock_sec": 2.0, "breaker_lock_sec": 3.0, "rate_lock_sec": 2.0, "retry_backoff_sec": [0.01, 0.02, 0.03],
+  "providers": {
+    "p-slow": { "name": "slow", "base_url": "http://127.0.0.1:19997/v1",
+                "headers": { "Authorization": "Bearer \${key}" } }
+  },
+  "api_keys": { "k-slow": { "name": "key-slow", "env": "TG_SLOW_KEY" } },
+  "models": { "m1": { "name": "deepseek-v4.1-flash" } },
+  "upstreams": { "u-slow": { "provider": "p-slow", "key": "k-slow", "model": "m1" } },
+  "groups": { "rl-model": ["u-slow"] }
 }
 EOF
     start_slow 19997 2 "$TMP/rl429-count.txt" || fail "慢上游未就绪"
@@ -751,7 +879,7 @@ case_logging() {
     say "=== logging (JSONL 逐笔明细 + 模型名改写) ==="
     local LOG="$TMP/log-logging.jsonl"
     rm -f "$LOG"
-    gen_config1 "$TMP/cfg-logging.json" 18806 "$LOG" 19006 fu true 20 400 400 test-model
+    gen_config1 "$TMP/cfg-logging.json" 18806 "$LOG" 19006 test-model true 20 400 400 u1
     start_fake 19006 20
     start_proxy 18806 "$TMP/cfg-logging.json"
 
@@ -760,14 +888,15 @@ case_logging() {
     local n=0 bad=0
     while IFS= read -r line; do
         n=$((n + 1))
+        # v1 的逐笔明细: upstream 是 U 键, 并新增 provider / key 两个身份字段 (设计 §4.11)。
         if ! printf '%s' "$line" | jq -e \
-            'has("logical") and has("upstream") and has("model") and has("usage") and has("missing_usage") and has("queued") and has("status") and .logical=="test-model" and .model=="deepseek-v4.1-flash" and .upstream=="fu"' \
+            'has("logical") and has("upstream") and has("model") and has("usage") and has("missing_usage") and has("queued") and has("status") and .logical=="test-model" and .model=="deepseek-v4.1-flash" and .upstream=="u1" and .provider=="p1" and .key=="k1"' \
             > /dev/null 2>&1; then
             bad=$((bad + 1))
         fi
     done < "$LOG"
     [ "$n" -ge 2 ] && [ "$bad" = 0 ] &&
-        pass "日志 $n 行, 字段齐全, 模型名已改写为真实 id" || fail "日志校验: n=$n bad=$bad"
+        pass "日志 $n 行, 字段齐全 (含 provider/key), 模型名已改写为真实 id" || fail "日志校验: n=$n bad=$bad"
 
     # O3: source 头写入日志。
     curl -s -o /dev/null -X POST "http://127.0.0.1:18806/v1/chat/completions" \
@@ -790,7 +919,7 @@ case_overhead() {
     local LOG="$TMP/log-oh.jsonl"
     rm -f "$LOG"
     # 节拍调到 1ms: 这里量的是代理自身开销, 不该被出队节拍盖住。
-    gen_config1 "$TMP/cfg-oh.json" 18807 "$LOG" 19007 fu true 1 2000 2000 test-model
+    gen_config1 "$TMP/cfg-oh.json" 18807 "$LOG" 19007 test-model true 1 2000 2000 u1
     start_fake 19007 20
     start_proxy 18807 "$TMP/cfg-oh.json"
 
@@ -821,7 +950,7 @@ case_hup() {
     say "=== hup (SIGHUP 重载: 别名生效 + 门控参数热加载) ==="
     local LOG="$TMP/log-hup.jsonl" CFG="$TMP/cfg-hup.json" PLOG="$TMP/proxy-18809.log"
     rm -f "$LOG" "$PLOG"
-    gen_config1 "$CFG" 18809 "$LOG" 19009 fu true 20 2000 2000 test-model
+    gen_config1 "$CFG" 18809 "$LOG" 19009 test-model true 20 2000 2000 u1
     start_fake 19009 20
     start_proxy 18809 "$CFG"
     local pid="${PROCS[${#PROCS[@]} - 1]}"
@@ -834,13 +963,13 @@ case_hup() {
     [ "$code" = "200" ] && pass "重载后仍正常服务 200" || fail "重载后 -> $code"
 
     # 改门控节拍 (20ms -> 600ms) 后热加载: 紧接着的第二笔必须等节拍, 日志 queue_ms 能看出来。
-    gen_config1 "$CFG" 18809 "$LOG" 19009 fu true 600 2000 2000 test-model
+    gen_config1 "$CFG" 18809 "$LOG" 19009 test-model true 600 2000 2000 u1
     kill -HUP "$pid"
     sleep 0.4
     post 18809 '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}' > /dev/null
     code=$(post 18809 '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}')
     local qms
-    qms=$(jq -r 'select(.upstream=="fu") | .queue_ms' "$LOG" | tail -1)
+    qms=$(jq -r 'select(.upstream=="u1") | .queue_ms' "$LOG" | tail -1)
     [ "$code" = "200" ] && python3 -c "import sys; sys.exit(0 if ${qms:-0} >= 400 else 1)" &&
         pass "门控节拍热加载生效 (queue_ms=${qms}ms >= 400)" || fail "节拍未热加载 (code=$code queue_ms=$qms)"
 }
@@ -852,7 +981,7 @@ case_reqid() {
     say "=== reqid (请求编号: 分钟基数 + 分钟内序号, 跨重启不回落) ==="
     local LOG="$TMP/log-reqid.jsonl"
     rm -f "$LOG"
-    gen_config1 "$TMP/cfg-reqid.json" 18850 "$LOG" 19050 fu true 20 400 400 test-model
+    gen_config1 "$TMP/cfg-reqid.json" 18850 "$LOG" 19050 test-model true 20 400 400 u1
     start_fake 19050 20
     start_proxy 18850 "$TMP/cfg-reqid.json"
 
@@ -863,7 +992,7 @@ case_reqid() {
         [ "$code" = "200" ] || fail "reqid 第 $i 笔 -> $code (want 200)"
     done
     local ids n dup minid maxid mins
-    ids=$(jq -r 'select(.upstream=="fu" and .req>0) | .req' "$LOG")
+    ids=$(jq -r 'select(.upstream=="u1" and .req>0) | .req' "$LOG")
     n=$(printf '%s\n' "$ids" | wc -l | tr -d ' ')
     [ "$n" = "3" ] && pass "3 笔日志都带请求编号" || fail "带编号的日志行数=$n (want 3)"
     dup=$(printf '%s\n' "$ids" | sort -n | uniq -d | wc -l | tr -d ' ')
@@ -888,13 +1017,13 @@ case_reqid() {
     # 重启进程: 新请求的编号与重启前最后一笔不同 (序号从头数), 且分钟基数不回退。
     local pid lastold last
     pid="${PROCS[${#PROCS[@]} - 1]}"
-    lastold=$(jq -r 'select(.upstream=="fu" and .req>0) | .req' "$LOG" | tail -1)
+    lastold=$(jq -r 'select(.upstream=="u1" and .req>0) | .req' "$LOG" | tail -1)
     kill "$pid"
     wait "$pid" 2> /dev/null
     start_proxy 18850 "$TMP/cfg-reqid.json"
     code=$(post 18850 '{"model":"test-model","messages":[{"role":"user","content":"hi"}]}')
     [ "$code" = "200" ] && pass "重启后新请求 200" || fail "重启后 -> $code"
-    last=$(jq -r 'select(.upstream=="fu" and .req>0) | .req' "$LOG" | tail -1)
+    last=$(jq -r 'select(.upstream=="u1" and .req>0) | .req' "$LOG" | tail -1)
     [ "$last" = "$lastold" ] \
         && fail "重启后编号与旧进程最后一笔相同 ($last)" \
         || pass "重启后编号与旧进程最后一笔不同 (旧 $lastold -> 新 $last)"
@@ -908,7 +1037,7 @@ case_responses() {
     say "=== responses (/v1/responses: 转发 + usage 口径归一 + 流终态 + model 改写) ==="
     local LOG="$TMP/log-responses.jsonl"
     rm -f "$LOG"
-    gen_config1 "$TMP/cfg-responses.json" 18808 "$LOG" 19008 fu true 20 400 400 test-model
+    gen_config1 "$TMP/cfg-responses.json" 18808 "$LOG" 19008 test-model true 20 400 400 u1
     start_fake 19008 20
     start_proxy 18808 "$TMP/cfg-responses.json"
 

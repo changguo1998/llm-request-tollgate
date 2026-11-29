@@ -10,11 +10,9 @@ import (
 // TestReloadTimeouts 验证三项超时随 applyConfig 热更新 (transport 不重建):
 // connect / stream_idle 走原子值, response_header 写回 transport 字段。
 func TestReloadTimeouts(t *testing.T) {
-	app := newTestAppCfg(t, &Config{
-		ConnectSec: 1, ResponseHeaderSec: 2, StreamIdleSec: 3,
-		Upstreams: []UpstreamCfg{{ID: "u1", BaseURL: "http://127.0.0.1:1/v1",
-			AuthHeader: "Authorization", Key: "k"}},
-	})
+	cfg := testConfig(t, "http://127.0.0.1:1/v1")
+	cfg.ConnectSec, cfg.ResponseHeaderSec, cfg.StreamIdleSec = 1, 2, 3
+	app := newTestAppCfg(t, cfg)
 	want := func(connectNs, streamNs int64, rh time.Duration) {
 		t.Helper()
 		if got := app.connectNs.Load(); got != connectNs {
@@ -31,12 +29,10 @@ func TestReloadTimeouts(t *testing.T) {
 
 	// 热加载换三值: transport 指针不变 (连接池复用), 三个值即更新。
 	oldRT := app.transport
-	app.applyConfig(&Config{
-		ConnectSec: 5, ResponseHeaderSec: 6, StreamIdleSec: 7,
-		Upstreams: []UpstreamCfg{{ID: "u1", BaseURL: "http://127.0.0.1:1/v1",
-			AuthHeader: "Authorization", Key: "k"}},
-		Aliases: map[string][][2]string{"m1": {{"u1", "real-1"}}},
-	})
+	next := testConfig(t, "http://127.0.0.1:1/v1")
+	next.ConnectSec, next.ResponseHeaderSec, next.StreamIdleSec = 5, 6, 7
+	next.Listen, next.LogPath = cfg.Listen, cfg.LogPath
+	app.applyConfig(prepareTest(t, next))
 	if app.transport != oldRT {
 		t.Fatalf("热加载不应重建 transport")
 	}

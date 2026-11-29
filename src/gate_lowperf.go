@@ -9,15 +9,14 @@ import (
 // lowPerfReason 是低性能锁的原因标记 (落盘与观测面都按它认)。
 const lowPerfReason = "lowperf"
 
-// lowPerfExempt 是否该模型在低性能锁豁免名单里 (按真实模型 id 匹配): 名单内的模型
-// 禁止触发低性能锁。名单来自全局扁平键 lowperf_exempt, 热加载即生效。
-func (g GateCfg) lowPerfExempt(model string) bool {
-	for _, m := range g.LowPerfExempt {
-		if m == model {
-			return true
-		}
-	}
-	return false
+// lowPerfExempt 判定某条候选 (U) 触发低性能锁时是否被豁免: 名单带层级前缀
+// (provider / key / model / upstream / group), 支持通配, 解析与匹配在配置层
+// (config.go 的 lowPerfExempt), 热加载即生效。
+func (a *App) lowPerfExempt(upID string) bool {
+	a.mu.RLock()
+	c := a.cfg
+	a.mu.RUnlock()
+	return c != nil && c.lowPerfExempt(upID)
 }
 
 // 判定样本: 至少 minPerfSamples 笔才判 (单笔可能是刚开流就断的短请求);
@@ -33,16 +32,12 @@ const (
 // 低吞吐。高延迟 = 窗口内平均首字节时延超过阈值; 两个分支任一命中即返回 low=true, 由调用方
 // 加锁。sampled 表示这笔是否记入了历史性能值 (供落盘节流)。触发后清空窗口样本。
 func (c *cand) notePerf(model string, perf float64, ttfbMs int64, g GateCfg) (peak, avg, latAvg float64, low, sampled bool) {
-	// 豁免名单 (lowperf_exempt): 名单内的模型禁止触发低性能锁, 也不收集样本。
-	if g.lowPerfExempt(model) {
-		return 0, 0, 0, false, false
-	}
 	now := time.Now()
 	window := g.perfWindow()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	mg := c.gate(model)
-	if l := mg.lock; l.active(now) && l.reason == lowPerfReason {
+	if l := c.locks[lockLowPerf]; l.active(now) || l.recover {
 		return 0, 0, 0, false, false // 已经在低性能锁里: 等解锁后从新样本重判
 	}
 	if perf > 0 {
@@ -169,6 +164,10 @@ func (a *App) notePerfRequest(upID, model string, tok int, decodeMs, ttfbMs, byt
 	if c == nil {
 		return
 	}
+	// 豁免名单 (lowperf_exempt): 命中的候选禁止触发低性能锁, 也不收集样本。
+	if a.lowPerfExempt(upID) {
+		return
+	}
 	// 每请求性能值: 有解码段 (流式) 才算; 响应字节齐全时按当前参数表算 r* = m*(c/d)*(c/b)^(-g),
 	// 缺字节或缺参数退原始解码速率。
 	var perf float64
@@ -242,8 +241,6 @@ func (c *cand) modelLowPerfLocked(model string) bool {
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if g := c.peekGate(model); g != nil {
-		return g.lock.active(now) && g.lock.reason == lowPerfReason
-	}
-	return false
+	l, ok := c.locks[lockLowPerf]
+	return ok && (l.active(now) || l.recover)
 }

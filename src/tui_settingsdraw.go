@@ -48,13 +48,17 @@ func (m *tuiModel) settingsInfo(c *tuiCanvas, e *tuiEditor) {
 
 // settingsParamsCol 画第 1 列: 全局参数 + 供应商。供应商高度 = 内容区 (信息区已扣除)
 // 去掉参数区与区间的空行, 超出的不画; 配置读不到时只显示错误。
+// v1 配置解析成功时, 供应商区换成只读的调度单元声明值 (§6 第 6 行): 行数同样受高度限制。
 func (m *tuiModel) settingsParamsCol(e *tuiEditor, body int) []string {
+	col1 := m.settingsGateLines(e, body)
+	col1 = append(col1, "")
+	if len(e.units) > 0 {
+		return m.settingsUnitLines(e, col1, body)
+	}
 	provH := 0
 	if e.usable() {
 		provH = min(len(e.providers), max(1, body-(1+len(gateLabels))-6))
 	}
-	col1 := m.settingsGateLines(e, body)
-	col1 = append(col1, "")
 	col1 = append(col1, settingsTitle("供应商", e.focus == 1))
 	if !e.usable() {
 		return append(col1, tuiYell+e.err+tuiReset)
@@ -66,6 +70,28 @@ func (m *tuiModel) settingsParamsCol(e *tuiEditor, body int) []string {
 		col1 = append(col1, m.settingsProviderLine(e, i, name))
 	}
 	return col1
+}
+
+// settingsUnitLines 画只读的调度单元区: 每个 (provider, key) 一行, 带展示名与声明值
+// rpm_limit / concurrency (没写写 -)。行数不超过内容区剩下的高度 (标题也占一行)。
+func (m *tuiModel) settingsUnitLines(e *tuiEditor, col1 []string, body int) []string {
+	if body-len(col1) < 2 {
+		return col1
+	}
+	col1 = append(col1, settingsTitle("调度单元 (只读)", false))
+	for _, u := range e.units {
+		if len(col1) >= body {
+			break
+		}
+		col1 = append(col1, settingsUnitLine(u))
+	}
+	return col1
+}
+
+// settingsUnitLine 是一个调度单元的显示行: 展示名 + 声明值 (只读, 灰字标签)。
+func settingsUnitLine(u tuiUnit) string {
+	return tuiIndent + u.disp + "  " + tuiGray + "rpm=" + tuiReset + u.rpm +
+		"  " + tuiGray + "并发=" + tuiReset + u.conc
 }
 
 // settingsGateLines 画全局参数区: 标签左对齐; 冒号后补齐到固定数字列, 数字右对齐

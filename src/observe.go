@@ -11,7 +11,7 @@ import (
 // 从日志里读, 服务不为 TUI 记账、不写状态文件。
 
 const (
-	viewVer     = "tollgate-state/2" // 观测面版本 (TUI 用它判断对端是不是这个接口)
+	viewVer     = "tollgate-state/3" // 观测面版本 (TUI 用它判断对端是不是这个接口)
 	viewEvents  = 2048               // 事件环容量 (阶段事件每笔数条, 环要大些才接得住一轮)
 	viewActives = 512                // 进行中请求的上限 (防泄漏兜底, 正常远低于此)
 )
@@ -92,6 +92,8 @@ type viewEvent struct {
 
 // candModelLock 是某个 upstream/model 头上的定时锁 (熔断 / 低性能), 供状态台显示。
 type candModelLock struct {
+	Upstream string `json:"upstream"`
+	Display  string `json:"display"`
 	Model    string `json:"model"`
 	Queue    int    `json:"queue"`     // 该真实模型的队列长度
 	Fails    int    `json:"fails"`     // 连续错误数
@@ -106,22 +108,29 @@ type candGroup struct {
 	LockMs int64  `json:"lock_ms,omitempty"` // > 0 = 该组在额度锁内, 剩这么久
 }
 
-// candView 是某候选上游的瞬时调度状态。
+// candView 是一个调度单元 (provider, key) 的瞬时调度状态。身份按 §7.1 第 2 条给全:
+// 内部用表键 (id / provider / key), 界面用显示名 (provider_disp / key_disp / display)。
 type candView struct {
-	ID       string          `json:"id"`
-	Queue    int             `json:"queue"`
-	InFlight int             `json:"in_flight"`
-	SoftCap  int             `json:"soft_cap"`
-	Probing  bool            `json:"probing"`
-	ErrStrk  int             `json:"err_streak"`       // 该上游下最大的连续错误数
-	PausedMs int64           `json:"paused_ms"`        // > 0 = 至少一个模型在退避, 取最久的
-	LockMs   int64           `json:"lock_ms"`          // > 0 = 至少一个额度组在锁中, 取最久的
-	LockWhy  string          `json:"lock_why"`         // quota
-	Groups   []candGroup     `json:"groups,omitempty"` // 该上游声明的额度组 (按配置顺序)
-	Models   []candModelLock `json:"models,omitempty"` // 每个真实模型的队列 / 退避 / 熔断锁
-	ConcMs   int64           `json:"conc_lock_ms"`     // > 0 = 并发锁 (只锁试探)
-	NextMs   int64           `json:"next_ms"`          // 距下次出队节拍
-	LastTps  float64         `json:"-"`                // 保留: TPS 从日志读, 不在这里
+	ID           string          `json:"id"`            // provider/key (内部键)
+	Provider     string          `json:"provider"`      // providers 表键
+	Key          string          `json:"key"`           // api_keys 表键
+	ProviderDisp string          `json:"provider_disp"` // provider 的显示名 (有 name 用 name)
+	KeyDisp      string          `json:"key_disp"`      // key 的显示名
+	Display      string          `json:"display"`       // provider-1(key-1)
+	Queue        int             `json:"queue"`         // 流量队列
+	ModelQueue   int             `json:"model_queue"`
+	InFlight     int             `json:"in_flight"`
+	SoftCap      int             `json:"soft_cap"`
+	Probing      bool            `json:"probing"`
+	ErrStrk      int             `json:"err_streak"`       // 该上游下最大的连续错误数
+	PausedMs     int64           `json:"paused_ms"`        // > 0 = 至少一个模型在退避, 取最久的
+	LockMs       int64           `json:"lock_ms"`          // > 0 = 至少一个额度组在锁中, 取最久的
+	LockWhy      string          `json:"lock_why"`         // quota
+	Groups       []candGroup     `json:"groups,omitempty"` // 该上游声明的额度组 (按配置顺序)
+	Models       []candModelLock `json:"models,omitempty"` // 每个真实模型的队列 / 退避 / 熔断锁
+	ConcMs       int64           `json:"conc_lock_ms"`     // > 0 = 并发锁 (只锁试探)
+	NextMs       int64           `json:"next_ms"`          // 距下次出队节拍
+	LastTps      float64         `json:"-"`                // 保留: TPS 从日志读, 不在这里
 }
 
 // stickyView 是某个逻辑名当前的粘性偏好候选 (观测面只读, 参与第 1 页的 * 标记与

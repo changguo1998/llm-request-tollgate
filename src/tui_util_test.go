@@ -36,7 +36,7 @@ func TestStatePaths(t *testing.T) {
 	if got, want := pulsePathFor(logPath), filepath.Join(dir, "tui-pulse.json"); got != want {
 		t.Errorf("pulse 路径应为 %q, 得到 %q", want, got)
 	}
-	if got, want := gatePathFor(logPath), filepath.Join(dir, "gate-state.json"); got != want {
+	if got, want := gatePathFor(logPath), filepath.Join(dir, "gate-state-2.json"); got != want {
 		t.Errorf("gate 路径应为 %q, 得到 %q", want, got)
 	}
 	if pulsePathFor("") != "" || gatePathFor("") != "" {

@@ -296,7 +296,8 @@ func (m *tuiModel) escKey() bool {
 }
 
 // flowKey 是第 1 页的行操作键: h/j/k/l 移动光标 (方向键仍走通用表滚动 / 切页), u 解锁
-// 光标处的锁, Enter 把光标所在模型行置为粘性偏好, c 清除该逻辑名的偏好。
+// 光标处的锁, R 重置光标所在上游行的并发上限 (只认上游表行), Enter 把光标所在模型行
+// 置为粘性偏好, c 清除该逻辑名的偏好。
 func (m *tuiModel) flowKey(b byte) (quit, handled bool) {
 	switch b {
 	case 'h':
@@ -309,6 +310,8 @@ func (m *tuiModel) flowKey(b byte) (quit, handled bool) {
 		m.flowMove(-1)
 	case 'u':
 		m.flowUnlock()
+	case 'R':
+		m.flowCapReset()
 	case '\r', '\n':
 		m.flowStickySet()
 	case 'c':
@@ -462,11 +465,12 @@ func pulsePathFor(logPath string) string {
 	return filepath.Join(filepath.Dir(logPath), "tui-pulse.json")
 }
 
+// gatePathFor 是状态文件名 (§8 第 1 条: v1 用 gate-state-2.json, 旧 gate-state.json 不读)。
 func gatePathFor(logPath string) string {
 	if logPath == "" {
 		return ""
 	}
-	return filepath.Join(filepath.Dir(logPath), "gate-state.json")
+	return filepath.Join(filepath.Dir(logPath), "gate-state-2.json")
 }
 
 func (a *App) logPath() string {

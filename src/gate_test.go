@@ -21,6 +21,9 @@ func TestNormGateDefaults(t *testing.T) {
 		g.ConcurrencyLockMs != 3600000 || g.QuotaLockMs != 600000 || g.BreakerLockMs != 300000 {
 		t.Fatalf("缺省值不符: %+v", g)
 	}
+	if g.RateLockMs != 60000 {
+		t.Fatalf("rate_lock_ms 缺省值不符: %d", g.RateLockMs)
+	}
 	want := []int{10000, 20000, 30000}
 	if len(g.RetryBackoffMs) != len(want) {
 		t.Fatalf("retry_backoff_ms 缺省值不符: %v", g.RetryBackoffMs)
@@ -39,10 +42,9 @@ func TestNormGateDefaults(t *testing.T) {
 
 // TestQueueFIFOAndPacing 核对按到达顺序放行, 且两笔放行的间隔不低于节拍。
 func TestQueueFIFOAndPacing(t *testing.T) {
-	c := newCand("u1")
+	c := newTestCandPace(50, 8) // 这一案只看队列, 不让并发上限挡路
 	g := testGate()
 	g.IntervalMs = 50
-	c.softCap = 8 // 这一案只看队列, 不让并发上限挡路
 
 	type res struct {
 		n  int
@@ -54,7 +56,7 @@ func TestQueueFIFOAndPacing(t *testing.T) {
 	for n := 1; n <= 3; n++ {
 		go func(n int) {
 			time.Sleep(time.Duration(n) * 15 * time.Millisecond) // 错开入队, 让顺序确定
-			_, why, _, _, ok := c.acquire(context.Background(), g, "m1", "")
+			_, why, _, _, ok := c.acquire(context.Background(), g, "m1")
 			ch <- res{n, time.Now(), ok, why}
 		}(n)
 	}
@@ -85,26 +87,26 @@ func TestQueueFIFOAndPacing(t *testing.T) {
 // TestSoftCapStartProbeAndGrow 核对并发上限起点 1, 满了先试探, 试探成功 +1,
 // 且同一时刻只允许一笔试探在飞。
 func TestSoftCapStartProbeAndGrow(t *testing.T) {
-	c := newCand("u1")
 	g := testGate()
-	if c.softCap != 1 {
-		t.Fatalf("并发上限起点应为 1, 实为 %d", c.softCap)
+	c := newTestCandPace(g.IntervalMs, minSoftCap)
+	if c.cap() != 1 {
+		t.Fatalf("并发上限起点应为 1, 实为 %d", c.cap())
 	}
-	if _, why, _, _, ok := c.acquire(context.Background(), g, "m1", ""); !ok {
+	if _, why, _, _, ok := c.acquire(context.Background(), g, "m1"); !ok {
 		t.Fatalf("第一笔应拿到槽位: %s", why)
 	}
-	kind, why, _, _, ok := c.acquire(context.Background(), g, "m1", "")
+	kind, why, _, _, ok := c.acquire(context.Background(), g, "m1")
 	if !ok || kind != slotProbe {
 		t.Fatalf("并发满时应试探: kind=%v ok=%v why=%s", kind, ok, why)
 	}
-	if _, why3, _, _, ok3 := c.acquire(context.Background(), g, "m1", ""); ok3 || why3 != "sem_timeout" {
+	if _, why3, _, _, ok3 := c.acquire(context.Background(), g, "m1"); ok3 || why3 != "sem_timeout" {
 		t.Fatalf("试探在飞时不该再试探, 应等信号量: ok=%v why=%s", ok3, why3)
 	}
 	c.finish(slotProbe, true) // 试探成功
-	if c.softCap != 2 {
-		t.Fatalf("试探成功后上限应为 2, 实为 %d", c.softCap)
+	if c.cap() != 2 {
+		t.Fatalf("试探成功后上限应为 2, 实为 %d", c.cap())
 	}
-	kind, why, _, _, ok = c.acquire(context.Background(), g, "m1", "")
+	kind, why, _, _, ok = c.acquire(context.Background(), g, "m1")
 	if !ok || kind != slotCapped {
 		t.Fatalf("上限放宽后应能正常拿到槽位: kind=%v ok=%v why=%s", kind, ok, why)
 	}
@@ -112,241 +114,239 @@ func TestSoftCapStartProbeAndGrow(t *testing.T) {
 
 // TestConcurrencyLockBlocksProbe 核对并发锁只锁试探: 锁内并发满就等信号量。
 func TestConcurrencyLockBlocksProbe(t *testing.T) {
-	c := newCand("u1")
 	g := testGate()
-	if _, _, _, _, ok := c.acquire(context.Background(), g, "m1", ""); !ok {
+	c := newTestCandPace(g.IntervalMs, minSoftCap)
+	if _, _, _, _, ok := c.acquire(context.Background(), g, "m1"); !ok {
 		t.Fatal("第一笔应拿到槽位")
 	}
-	c.lockConcurrency("concurrency", 500*time.Millisecond)
-	if _, why, _, _, ok := c.acquire(context.Background(), g, "m1", ""); ok || why != "sem_timeout" {
+	c.lockConcurrency(lockConcurrency, 500*time.Millisecond)
+	if _, why, _, _, ok := c.acquire(context.Background(), g, "m1"); ok || why != "sem_timeout" {
 		t.Fatalf("并发锁生效时不该试探: ok=%v why=%s", ok, why)
 	}
-	if lock, left, _ := func() (bool, time.Duration, string) {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		return c.concLock.active(time.Now()), c.concLock.left(time.Now()), c.concLock.reason
-	}(); !lock || left <= 0 {
-		t.Fatal("并发锁应处于生效状态")
+	c.mu.Lock()
+	l, ok := c.locks[lockConcurrency]
+	n := c.concLocked
+	c.mu.Unlock()
+	if !ok || !l.active(time.Now()) || l.left(time.Now()) <= 0 {
+		t.Fatalf("并发锁应处于生效状态: ok=%v left=%s", ok, l.left(time.Now()))
+	}
+	// 并发锁不算挡路的锁 (请求照常排队), 只抑制调度单元的试探笔。
+	if locked, _, _ := c.locked(); locked {
+		t.Fatal("并发锁不该把候选整体判成 locked")
+	}
+	if n == 0 {
+		t.Fatal("并发锁应记进调度单元的抑制计数")
 	}
 }
 
-// TestClassifyRules 核对规则语义: 关键词优先 (与状态码无关), 关键词判不出来时才用
-// 纯状态码规则兜底, 两档里都是额度类先于并发类, 没规则一律兜底。
+// TestClassifyRules 核对规则语义: 类内是「或」(状态码命中任一或关键词出现任一都算),
+// 数组顺序即优先级, 一条都没命中返回空串 (走通用兜底)。
 func TestClassifyRules(t *testing.T) {
-	if got := (&UpstreamCfg{}).classify(429, []byte("rate limited")); got != classOther {
-		t.Fatalf("空规则表应走通用兜底, 实为 %v", got)
+	if got := (&UpstreamCfg{}).classify(429, []byte("rate limited")); got != "" {
+		t.Fatalf("空规则表应走通用兜底, 实为 %q", got)
 	}
-	u := &UpstreamCfg{Errors: &ErrRules{
-		Quota: []ErrRule{
-			{Status: []int{402, 429}, Contains: []string{"insufficient balance"}},
-		},
-		Concurrency: []ErrRule{
-			{Status: []int{429}, Contains: []string{"max parallel"}},
-		},
+	u := &UpstreamCfg{Error: []ErrClass{
+		{Name: lockQuota, Codes: []int{402}, Keywords: []string{"insufficient balance"}},
+		{Name: lockConcurrency, Codes: []int{429}, Keywords: []string{"max parallel"}},
 	}}
-	// 状态码对上但关键词没出现: 写了关键词的规则不按状态码命中 (429 是限流与额度共用的码)。
-	if got := u.classify(429, []byte(`{"error":{"message":"rate limit reached"}}`)); got != classOther {
-		t.Fatalf("只有状态码对上应走兜底, 实为 %v", got)
+	// 状态码命中即归该类 (类内是或; 配 429 的类要自己承担混用码的后果 —— 设计 §4.6 第 7 条)。
+	if got := u.classify(429, []byte(`{"error":{"message":"rate limit reached"}}`)); got != lockConcurrency {
+		t.Fatalf("429 命中并发类的状态码应判并发, 实为 %q", got)
 	}
 	// 关键词命中就定类, 状态码不再必要 (跨版本漂移的状态码不该拦着)。
-	if got := u.classify(500, []byte(`{"error":{"message":"insufficient balance"}}`)); got != classQuota {
-		t.Fatalf("关键词命中即应判额度, 实为 %v", got)
+	if got := u.classify(500, []byte(`{"error":{"message":"insufficient balance"}}`)); got != lockQuota {
+		t.Fatalf("关键词命中即应判额度, 实为 %q", got)
 	}
-	if got := u.classify(402, []byte(`{"error":{"message":"Insufficient Balance"}}`)); got != classQuota {
-		t.Fatalf("状态码加关键词命中应判额度, 实为 %v", got)
+	if got := u.classify(402, []byte(`{"error":{"message":"Insufficient Balance"}}`)); got != lockQuota {
+		t.Fatalf("状态码加关键词命中应判额度, 实为 %q", got)
 	}
 	// 关键词只在 error.type 里 (LiteLLM 那种) 也要能命中, 且大小写不敏感。
-	if got := u.classify(429, []byte(`{"type":"error","error":{"type":"Max Parallel Request Limit reached"}}`)); got != classConcurrency {
-		t.Fatalf("关键词取自 error.type 时应判并发, 实为 %v", got)
+	if got := u.classify(400, []byte(`{"type":"error","error":{"type":"Max Parallel Request Limit reached"}}`)); got != lockConcurrency {
+		t.Fatalf("关键词取自 error.type 时应判并发, 实为 %q", got)
 	}
-	// 额度与并发同时命中时, 额度优先 (不可重试的那一类先判)。
-	both := &UpstreamCfg{Errors: &ErrRules{
-		Quota:       []ErrRule{{Status: []int{429}, Contains: []string{"quota"}}},
-		Concurrency: []ErrRule{{Status: []int{429}, Contains: []string{"parallel"}}},
+	// 两类同时命中时按数组顺序, 额度排在前面 (不可重试的那一类先判)。
+	both := &UpstreamCfg{Error: []ErrClass{
+		{Name: lockQuota, Keywords: []string{"quota"}},
+		{Name: lockConcurrency, Keywords: []string{"parallel"}},
 	}}
-	if got := both.classify(429, []byte(`{"error":{"message":"quota and parallel limit"}}`)); got != classQuota {
-		t.Fatalf("两类同时命中应判额度, 实为 %v", got)
+	if got := both.classify(429, []byte(`{"error":{"message":"quota and parallel limit"}}`)); got != lockQuota {
+		t.Fatalf("两类同时命中应按数组顺序判额度, 实为 %q", got)
 	}
-	// 空规则 (status 与 contains 都没有) 不该命中一切。
-	if got := (&UpstreamCfg{Errors: &ErrRules{Quota: []ErrRule{{}}}}).classify(429, nil); got != classOther {
-		t.Fatalf("空规则应不命中, 实为 %v", got)
+	// 空规则 (codes 与 keywords 都没有) 不该命中一切。
+	if got := (&UpstreamCfg{Error: []ErrClass{{Name: lockQuota}}}).classify(429, nil); got != "" {
+		t.Fatalf("空规则应不命中, 实为 %q", got)
 	}
 	// 非 JSON body (纯文本) 退回整段 body 匹配。
-	if got := u.classify(429, []byte("insufficient balance")); got != classQuota {
-		t.Fatalf("纯文本 body 也应能命中, 实为 %v", got)
+	if got := u.classify(400, []byte("insufficient balance")); got != lockQuota {
+		t.Fatalf("纯文本 body 也应能命中, 实为 %q", got)
 	}
-	// 关键词一条都没命中时, 才轮到纯状态码规则兜底。
-	st := &UpstreamCfg{Errors: &ErrRules{
-		Quota:       []ErrRule{{Status: []int{402}}},
-		Concurrency: []ErrRule{{Status: []int{429}}},
+	// 一条规则都没命中: 空串, 由调用方记未分类样本并走兜底。
+	st := &UpstreamCfg{Error: []ErrClass{
+		{Name: "server_internal", Codes: []int{500, 502, 503}},
 	}}
-	if got := st.classify(402, []byte(`{"error":{"message":"payment required"}}`)); got != classQuota {
-		t.Fatalf("纯状态码规则应兜底判额度, 实为 %v", got)
-	}
-	if got := st.classify(429, []byte(`{"error":{"message":"slow down"}}`)); got != classConcurrency {
-		t.Fatalf("纯状态码规则应兜底判并发, 实为 %v", got)
-	}
-	// 关键词优先于纯状态码规则: 同一笔 429, 关键词判并发就不该被状态码兜底成额度。
-	mixed := &UpstreamCfg{Errors: &ErrRules{
-		Quota:       []ErrRule{{Status: []int{429}}},
-		Concurrency: []ErrRule{{Contains: []string{"max parallel"}}},
-	}}
-	if got := mixed.classify(429, []byte(`{"error":{"message":"max parallel reached"}}`)); got != classConcurrency {
-		t.Fatalf("关键词应优先于状态码兜底, 实为 %v", got)
+	if got := st.classify(402, []byte(`{"error":{"message":"payment required"}}`)); got != "" {
+		t.Fatalf("没命中任何类应返回空串, 实为 %q", got)
 	}
 }
 
-// TestClassifyProviderRules 用调研文档里 ustc / arkcp / group 的真实规则过一遍。
+// TestClassifyProviderRules 用调研文档里 ustc / arkcp / group 的真实规则过一遍:
+// 429 这类混用码只挂在最后一档 rate 上, 额度与并发都靠关键词判定, 数组顺序保证
+// 「额度 / 并发」先于「频率」命中。
 func TestClassifyProviderRules(t *testing.T) {
-	ustc := &UpstreamCfg{Errors: &ErrRules{
-		Quota: []ErrRule{{Status: []int{400, 422, 429}, Contains: []string{
-			"budget_exceeded", "Budget has been exceeded!", "ExceededBudget:", "exceeded budget for model="}}},
-		Concurrency: []ErrRule{{Status: []int{429}, Contains: []string{
-			"Max parallel request limit reached", "max_parallel_requests"}}},
+	ustc := &UpstreamCfg{Error: []ErrClass{
+		{Name: lockQuota, Codes: []int{400, 422}, Keywords: []string{
+			"budget_exceeded", "Budget has been exceeded!", "ExceededBudget:", "exceeded budget for model="}},
+		{Name: lockConcurrency, Keywords: []string{
+			"Max parallel request limit reached", "max_parallel_requests"}},
+		{Name: lockRate, Codes: []int{429}, Keywords: []string{"Rate limit exceeded"}},
+		{Name: "server_internal", Codes: []int{500, 502, 503}},
 	}}
 	cases := []struct {
 		name   string
 		status int
 		body   string
-		want   errClass
+		want   string
 	}{
-		{"ustc 普通限流 429 -> 兜底", 429,
-			`{"error":{"message":"Rate limit exceeded for model=deepseek-flash","type":"throttling_error"}}`, classOther},
+		{"ustc 普通限流 429 -> 频率", 429,
+			`{"error":{"message":"Rate limit exceeded for model=deepseek-flash","type":"throttling_error"}}`, lockRate},
 		{"ustc 预算耗尽 429 -> 额度", 429,
-			`{"error":{"message":"Budget has been exceeded! Max budget: 30.0","type":"budget_exceeded","code":"429"}}`, classQuota},
+			`{"error":{"message":"Budget has been exceeded! Max budget: 30.0","type":"budget_exceeded","code":"429"}}`, lockQuota},
 		{"ustc 预算耗尽 422 -> 额度", 422,
-			`{"error":{"type":"budget_exceeded","message":"ExceededBudget: key=abc"}}`, classQuota},
+			`{"error":{"type":"budget_exceeded","message":"ExceededBudget: key=abc"}}`, lockQuota},
 		{"ustc 在途并发 -> 并发", 429,
-			`{"error":{"message":"Max parallel request limit reached","type":"throttling_error"}}`, classConcurrency},
+			`{"error":{"message":"Max parallel request limit reached","type":"throttling_error"}}`, lockConcurrency},
 		{"ustc 模型无权限 403 -> 兜底", 403,
-			`{"error":{"message":"key_model_access_denied"}}`, classOther},
+			`{"error":{"message":"key_model_access_denied"}}`, ""},
+		{"ustc 5xx -> 内部错误", 503, `{"error":{"message":"upstream down"}}`, "server_internal"},
 	}
 	for _, c := range cases {
 		if got := ustc.classify(c.status, []byte(c.body)); got != c.want {
-			t.Fatalf("%s: got %v want %v", c.name, got, c.want)
+			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
 		}
 	}
 
-	ark := &UpstreamCfg{Errors: &ErrRules{
-		Quota: []ErrRule{{Status: []int{400, 403, 429}, Contains: []string{
+	ark := &UpstreamCfg{Error: []ErrClass{
+		{Name: lockQuota, Codes: []int{400, 403}, Keywords: []string{
 			"QuotaExceeded", "AgentPlanQuotaExceeded", "SetLimitExceeded", "AccountOverdueError",
-			"ServiceOverdue", "InvalidSubscription"}}},
-		Concurrency: []ErrRule{{Status: []int{429}, Contains: []string{"InflightBatchsizeExceeded"}}},
+			"ServiceOverdue", "InvalidSubscription"}},
+		{Name: lockConcurrency, Keywords: []string{"InflightBatchsizeExceeded"}},
+		{Name: lockRate, Codes: []int{429}},
 	}}
 	arkCases := []struct {
 		name   string
 		status int
 		body   string
-		want   errClass
+		want   string
 	}{
 		{"方舟配额族 -> 额度", 429,
-			`{"error":{"code":"QuotaExceeded.AgentPlanQuotaExceeded","message":"quota","type":""}}`, classQuota},
+			`{"error":{"code":"QuotaExceeded.AgentPlanQuotaExceeded","message":"quota","type":""}}`, lockQuota},
 		{"方舟欠费 403 -> 额度", 403,
-			`{"error":{"code":"AccountOverdueError","message":"overdue balance"}}`, classQuota},
+			`{"error":{"code":"AccountOverdueError","message":"overdue balance"}}`, lockQuota},
 		{"方舟在途批 -> 并发", 429,
-			`{"error":{"code":"InflightBatchsizeExceeded","message":"too many inflight"}}`, classConcurrency},
-		{"方舟限流 -> 兜底 (rate 档不单列)", 429,
-			`{"error":{"code":"RateLimitExceeded.EndpointRPMExceeded","message":"rpm"}}`, classOther},
-		{"方舟过载 -> 兜底", 429,
-			`{"error":{"code":"ServerOverloaded","message":"server overloaded"}}`, classOther},
+			`{"error":{"code":"InflightBatchsizeExceeded","message":"too many inflight"}}`, lockConcurrency},
+		{"方舟限流 -> 频率", 429,
+			`{"error":{"code":"RateLimitExceeded.EndpointRPMExceeded","message":"rpm"}}`, lockRate},
+		{"方舟过载 -> 频率", 429,
+			`{"error":{"code":"ServerOverloaded","message":"server overloaded"}}`, lockRate},
 	}
 	for _, c := range arkCases {
 		if got := ark.classify(c.status, []byte(c.body)); got != c.want {
-			t.Fatalf("%s: got %v want %v", c.name, got, c.want)
+			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
 		}
 	}
 
-	group := &UpstreamCfg{Errors: &ErrRules{
-		Quota: []ErrRule{{Status: []int{402, 429}, Contains: []string{
-			"user_credits_insufficient", "user_period_limit_exceeded", "insufficient", "usage limit", "credits"}}},
+	group := &UpstreamCfg{Error: []ErrClass{
+		{Name: lockQuota, Codes: []int{402}, Keywords: []string{
+			"user_credits_insufficient", "user_period_limit_exceeded", "insufficient", "usage limit", "credits"}},
 	}}
 	groupCases := []struct {
 		name   string
 		status int
 		body   string
-		want   errClass
+		want   string
 	}{
 		{"group 额度 -> 额度", 429,
-			`{"error":{"message":"user_credits_insufficient","code":"insufficient_credits"}}`, classQuota},
+			`{"error":{"message":"user_credits_insufficient","code":"insufficient_credits"}}`, lockQuota},
 		{"group 普通限流 -> 兜底", 429,
-			`{"error":{"message":"too many requests, slow down"}}`, classOther},
-		{"group 空 body 404 -> 兜底", 404, ``, classOther},
+			`{"error":{"message":"too many requests, slow down"}}`, ""},
+		{"group 空 body 404 -> 兜底", 404, ``, ""},
 	}
 	for _, c := range groupCases {
 		if got := group.classify(c.status, []byte(c.body)); got != c.want {
-			t.Fatalf("%s: got %v want %v", c.name, got, c.want)
+			t.Fatalf("%s: got %q want %q", c.name, got, c.want)
 		}
 	}
 }
 
-// TestLockKeepsLaterExpiry 核对同一个作用域里先后加锁时取更晚的到期时间; 组额度锁与
-// 模型熔断锁落在不同作用域, 互不覆盖, 且组锁只覆盖同组模型。
+// TestLockKeepsLaterExpiry 核对同一种锁先后加两次时取更晚的到期时间; 不同锁种各记一条,
+// 查询按锁种固定顺序返回第一把挡路的 (quota 在 breaker 之前)。
 func TestLockKeepsLaterExpiry(t *testing.T) {
-	c := newCand("u1")
-	c.lockGroup("g1", "quota", 300*time.Millisecond, "")
-	c.lockModel("m2", "breaker", 50*time.Millisecond, "")
-	if locked, _, reason := c.locked("m1", "g1"); !locked || reason != "quota" {
-		t.Fatalf("组锁该管住同组的所有模型: locked=%v reason=%s", locked, reason)
+	c := newTestCand()
+	c.lockKind(lockQuota, lockQuota, 300*time.Millisecond, "")
+	if locked, _, reason := c.locked(); !locked || reason != lockQuota {
+		t.Fatalf("额度锁应生效: locked=%v reason=%s", locked, reason)
 	}
-	if locked, _, _ := c.locked("m3", "g2"); locked {
-		t.Fatal("g1 的额度锁不该管住 g2")
+	c.lockKind(lockQuota, lockQuota, 400*time.Millisecond, "") // 同种锁里更晚的到期时间
+	locked, left, reason := c.locked()
+	if !locked || reason != lockQuota || left <= 300*time.Millisecond {
+		t.Fatalf("同种锁里更晚的应生效: locked=%v left=%s reason=%s", locked, left, reason)
 	}
-	c.lockGroup("g1", "quota", 400*time.Millisecond, "")   // 同组里更晚的额度锁
-	c.lockModel("m2", "breaker", 500*time.Millisecond, "") // 只锁 m2 的熔断锁
-	locked, left, reason := c.locked("m1", "g1")
-	if !locked || reason != "quota" || left <= 300*time.Millisecond {
-		t.Fatalf("同组内更晚的额度锁该生效: locked=%v left=%s reason=%s", locked, left, reason)
+	c.lockKind(lockQuota, lockQuota, time.Second, "")
+	locked, left, reason = c.locked()
+	if !locked || reason != lockQuota || left <= 900*time.Millisecond {
+		t.Fatalf("同种锁内更晚的锁应生效: locked=%v left=%s reason=%s", locked, left, reason)
 	}
-	locked, left, reason = c.locked("m2", "g1")
-	if !locked || reason != "breaker" || left <= 400*time.Millisecond {
-		t.Fatalf("两把锁同时在时以模型锁为准: locked=%v left=%s reason=%s", locked, left, reason)
+	// 另一种锁同时存在: 查询按 lockKinds 顺序先报 quota, 清掉 quota 后才报 breaker。
+	c.lockKind(lockBreaker, lockBreaker, 500*time.Millisecond, "")
+	if _, _, reason := c.locked(); reason != lockQuota {
+		t.Fatalf("两把锁同时在时应先报 quota (锁种顺序), 实为 %s", reason)
 	}
-	c.lockModel("m2", "breaker", time.Second, "")
-	locked, left, reason = c.locked("m2", "g1")
-	if !locked || reason != "breaker" || left <= 900*time.Millisecond {
-		t.Fatalf("同作用域内更晚的锁应生效: locked=%v left=%s reason=%s", locked, left, reason)
+	c.clearKind(lockQuota)
+	if locked, _, reason := c.locked(); !locked || reason != lockBreaker {
+		t.Fatalf("清掉 quota 后应报 breaker: locked=%v reason=%s", locked, reason)
 	}
 }
 
-// TestModelLocksAreIsolated 核对熔断按 upstream/model 粒度: 一个模型连错 4 次只锁它自己,
-// 同家别的模型照常发送, 且别的模型的成功不会把它的计数洗掉。
+// TestModelLocksAreIsolated 核对锁与失败计数按候选 (U) 隔离: 一条 U 连错 4 次只锁它自己,
+// 同调度单元下的另一条候选照常发送, 且它的成功不会把前者计数洗掉。
 func TestModelLocksAreIsolated(t *testing.T) {
-	c := newCand("u1")
+	s := newSched("p1", "k1", 500, minSoftCap)
+	c1, c2 := newCand(s, "u1"), newCand(s, "u2")
 	g := testGate()
 	for n := 1; n <= 4; n++ {
-		if breaker := c.recordOther("m1", g); breaker != (n == 4) {
+		if breaker := c1.recordOther("bad-1", g); breaker != (n == 4) {
 			t.Fatalf("第 %d 次连续失败: 熔断=%v, 期望 %v", n, breaker, n == 4)
 		}
 	}
-	c.recordSuccess("m2") // 同家另一个模型成功
-	c.mu.Lock()
-	fails := c.gate("m1").fails
-	c.mu.Unlock()
+	c2.recordSuccess("good-1") // 同一调度单元下另一条候选成功
+	c1.mu.Lock()
+	fails := c1.gate("bad-1").fails
+	c1.mu.Unlock()
 	if fails != 4 {
-		t.Fatalf("别的模型的成功不该清掉 m1 的计数, 实为 %d", fails)
+		t.Fatalf("别的候选的成功不该清掉 u1 的计数, 实为 %d", fails)
 	}
-	if locked, _, _ := c.locked("m2", ""); locked {
-		t.Fatal("m1 的熔断不该锁住 m2")
+	if locked, _, _ := c2.locked(); locked {
+		t.Fatal("u1 的退避 / 熔断不该锁住 u2")
 	}
-	c.lockModel("m1", "breaker", time.Minute, "")
-	if locked, _, reason := c.locked("m1", ""); !locked || reason != "breaker" {
-		t.Fatalf("m1 该在熔断锁内: locked=%v reason=%s", locked, reason)
+	c1.lockKind(lockBreaker, lockBreaker, time.Minute, "")
+	if locked, _, reason := c1.locked(); !locked || reason != lockBreaker {
+		t.Fatalf("u1 该在熔断锁内: locked=%v reason=%s", locked, reason)
 	}
-	if locked, _, _ := c.locked("m2", ""); locked {
-		t.Fatal("m1 的熔断锁不该传导给 m2")
+	if locked, _, _ := c2.locked(); locked {
+		t.Fatal("u1 的熔断锁不该传导给 u2")
 	}
 }
 
 // TestProviderLockReleasesQueued 核对加锁时排队者会退出队列 (由上层换下一个候选)。
 func TestProviderLockReleasesQueued(t *testing.T) {
-	c := newCand("u1")
+	c := newTestCand()
 	g := normGate(GateCfg{IntervalMs: 500, SemWaitMs: 300, QueueWaitMs: 2000})
-	if _, _, _, _, ok := c.acquire(context.Background(), g, "m1", "g1"); !ok {
+	if _, _, _, _, ok := c.acquire(context.Background(), g, "m1"); !ok {
 		t.Fatal("第一笔应拿到槽位")
 	}
 	done := make(chan string, 1)
 	go func() {
-		_, why, _, _, ok := c.acquire(context.Background(), g, "m1", "g1")
+		_, why, _, _, ok := c.acquire(context.Background(), g, "m1")
 		if ok {
 			done <- "ok"
 			return
@@ -355,7 +355,7 @@ func TestProviderLockReleasesQueued(t *testing.T) {
 	}()
 	time.Sleep(30 * time.Millisecond) // 让它进队列并卡在节拍上
 	start := time.Now()
-	c.lockGroup("g1", "quota", 200*time.Millisecond, "")
+	c.lockKind(lockQuota, lockQuota, 200*time.Millisecond, "")
 	select {
 	case why := <-done:
 		if why != "locked" {
@@ -369,19 +369,19 @@ func TestProviderLockReleasesQueued(t *testing.T) {
 	}
 }
 
-// TestGroupLockReleasesOnlyItsGroup 核对额度锁只让同组的排队者退出队列; 同家别的组的
-// 请求照常按节拍发出, 不被连坐。
-func TestGroupLockReleasesOnlyItsGroup(t *testing.T) {
-	c := newCand("u1")
+// TestLockReleasesOnlyItsCandidate 核对候选级的锁只让该候选的排队者退出队列; 同一调度
+// 单元下另一条候选的请求照常按节拍发出, 不被连坐 (要整条 key 连坐得靠 locks 里的组)。
+func TestLockReleasesOnlyItsCandidate(t *testing.T) {
+	s := newSched("p1", "k1", 500, 8)
+	c1, c2 := newCand(s, "u1"), newCand(s, "u2")
 	g := normGate(GateCfg{IntervalMs: 500, SemWaitMs: 300, QueueWaitMs: 2000})
-	c.softCap = 8
 	// 热身请求占住节拍, 让后面两笔都卡在流量队列上。
-	if _, _, _, _, ok := c.acquire(context.Background(), g, "warm", ""); !ok {
+	if _, _, _, _, ok := c1.acquire(context.Background(), g, "warm"); !ok {
 		t.Fatal("热身请求应拿到槽位")
 	}
 	grouped := make(chan string, 1)
 	go func() {
-		_, why, _, _, ok := c.acquire(context.Background(), g, "m1", "g1")
+		_, why, _, _, ok := c1.acquire(context.Background(), g, "bad-1")
 		if ok {
 			grouped <- "ok"
 			return
@@ -390,7 +390,7 @@ func TestGroupLockReleasesOnlyItsGroup(t *testing.T) {
 	}()
 	other := make(chan string, 1)
 	go func() {
-		_, why, _, _, ok := c.acquire(context.Background(), g, "m2", "g2")
+		_, why, _, _, ok := c2.acquire(context.Background(), g, "good-1")
 		if ok {
 			other <- "ok"
 			return
@@ -398,28 +398,28 @@ func TestGroupLockReleasesOnlyItsGroup(t *testing.T) {
 		other <- why
 	}()
 	time.Sleep(30 * time.Millisecond)
-	c.lockGroup("g1", "quota", 2*time.Second, "")
+	c1.lockKind(lockQuota, lockQuota, 2*time.Second, "")
 	select {
 	case why := <-grouped:
 		if why != "locked" {
-			t.Fatalf("g1 的排队者应退出队列, 实为 %s", why)
+			t.Fatalf("u1 的排队者应退出队列, 实为 %s", why)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("g1 的排队者没有被释放")
+		t.Fatal("u1 的排队者没有被释放")
 	}
 	select {
 	case why := <-other:
 		if why != "ok" {
-			t.Fatalf("g2 不该被 g1 的额度锁挡住, 实为 %s", why)
+			t.Fatalf("u2 不该被 u1 的锁挡住, 实为 %s", why)
 		}
 	case <-time.After(time.Second):
-		t.Fatal("g2 的请求没有被放行")
+		t.Fatal("u2 的请求没有被放行")
 	}
 }
 
 // TestBackoffSequence 核对连续失败按次数逐级加长暂停, 第 4 次熔断, 成功后清零。
 func TestBackoffSequence(t *testing.T) {
-	c := newCand("u1")
+	c := newTestCand()
 	g := testGate() // retry_backoff_ms 未给, 走缺省 [10000, 20000, 30000]
 	prev := time.Duration(0)
 	for n := 1; n <= 3; n++ {
@@ -449,42 +449,35 @@ func TestBackoffSequence(t *testing.T) {
 	}
 }
 
-// TestGateStateRoundTrip 核对定时锁落盘后能在重启时恢复 (组锁与模型锁都算), 过期或
-// 未知上游的不恢复; 组锁只恢复到它自己的组。
+// TestGateStateRoundTrip 核对定时锁落盘后能在重启时恢复, 过期或未知候选的不恢复;
+// 锁按 (锁种, 候选) 记账, 重启后锁种与剩余时间都还原。
 func TestGateStateRoundTrip(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "gate-state.json")
-	a := &App{cands: map[string]*cand{"u1": newCand("u1")}, gatePath: path}
-	a.cands["u1"].lockGroup("g1", "quota", 10*time.Minute, "")
-	a.cands["u1"].lockGroup("g2", "quota", time.Hour, "")
-	a.cands["u1"].lockModel("m2", "breaker", 5*time.Minute, "")
+	path := filepath.Join(t.TempDir(), "gate-state-2.json")
+	a := newBareAppCands(path, nil, "u1")
+	a.cands["u1"].lockKind(lockQuota, lockQuota, 10*time.Minute, "")
+	a.cands["u1"].lockKind(lockBreaker, lockBreaker, 5*time.Minute, "")
 	a.saveGateState()
 	if _, err := os.Stat(path); err != nil {
 		t.Fatalf("锁状态没有落盘: %v", err)
 	}
 
-	restarted := &App{cands: map[string]*cand{"u1": newCand("u1")}, gatePath: path}
+	restarted := newBareAppCands(path, nil, "u1")
 	restarted.loadGateState()
-	locked, left, reason := restarted.cands["u1"].locked("m1", "g1")
-	if !locked || reason != "quota" || left < 9*time.Minute {
-		t.Fatalf("重启后应恢复未到期的组锁: locked=%v left=%s reason=%s", locked, left, reason)
+	locked, left, reason := restarted.cands["u1"].locked()
+	if !locked || reason != lockQuota || left < 9*time.Minute {
+		t.Fatalf("重启后应恢复未到期的额度锁: locked=%v left=%s reason=%s", locked, left, reason)
 	}
-	if locked, _, reason := restarted.cands["u1"].locked("m9", "g2"); !locked || reason != "quota" {
-		t.Fatalf("g2 的锁也该恢复: locked=%v reason=%s", locked, reason)
-	}
-	if locked, _, _ := restarted.cands["u1"].locked("m3", "g3"); locked {
-		t.Fatal("g1 的锁不该恢复到 g3")
-	}
-	if locked, left, reason := restarted.cands["u1"].locked("m2", "g1"); !locked || reason != "breaker" || left < 4*time.Minute {
-		t.Fatalf("两把锁同时在时该报模型锁: locked=%v left=%s reason=%s", locked, left, reason)
+	restarted.cands["u1"].clearKind(lockQuota)
+	if locked, left, reason := restarted.cands["u1"].locked(); !locked || reason != lockBreaker || left < 4*time.Minute {
+		t.Fatalf("重启后应恢复未到期的熔断锁: locked=%v left=%s reason=%s", locked, left, reason)
 	}
 
-	// 过期记录不恢复; 组锁只锁本组; 未知上游的记录跳过。
-	modelOnly := filepath.Join(t.TempDir(), "gate-state.json")
-	state := gateState{Locks: map[string]gateLockRec{
-		"u1/m1":       {UntilMs: time.Now().Add(-time.Minute).UnixMilli(), Reason: "breaker", Upstream: "u1", Model: "m1"},
-		"u1/m2":       {UntilMs: time.Now().Add(time.Hour).UnixMilli(), Reason: "breaker", Upstream: "u1", Model: "m2"},
-		"u1/group:g1": {UntilMs: time.Now().Add(time.Hour).UnixMilli(), Reason: "quota", Upstream: "u1", Group: "g1"},
-		"ghost":       {UntilMs: time.Now().Add(time.Hour).UnixMilli(), Reason: "quota", Upstream: "ghost"},
+	// 过期记录不恢复; 未知候选的记录跳过; 版本不对的文件整体忽略。
+	modelOnly := filepath.Join(t.TempDir(), "gate-state-2.json")
+	state := gateState{Version: gateStateVersion, Locks: []gateLockRec{
+		{Kind: lockBreaker, Upstream: "u1", UntilMs: time.Now().Add(-time.Minute).UnixMilli(), Reason: lockBreaker},
+		{Kind: lockLowPerf, Upstream: "u1", UntilMs: time.Now().Add(time.Hour).UnixMilli(), Reason: lowPerfReason},
+		{Kind: lockQuota, Upstream: "ghost", UntilMs: time.Now().Add(time.Hour).UnixMilli(), Reason: lockQuota},
 	}}
 	b, err := json.Marshal(state)
 	if err != nil {
@@ -493,47 +486,56 @@ func TestGateStateRoundTrip(t *testing.T) {
 	if err := os.WriteFile(modelOnly, b, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	again := &App{cands: map[string]*cand{"u1": newCand("u1")}, gatePath: modelOnly}
+	again := newBareAppCands(modelOnly, nil, "u1")
 	again.loadGateState()
-	if locked, _, _ := again.cands["u1"].locked("m1", ""); locked {
-		t.Fatal("已过期的锁不该恢复")
+	locked, left, reason = again.cands["u1"].locked()
+	if !locked || reason != lockLowPerf || left < 50*time.Minute {
+		t.Fatalf("该恢复 u1 的低性能锁: locked=%v left=%s reason=%s", locked, left, reason)
 	}
-	if locked, left, reason := again.cands["u1"].locked("m2", ""); !locked || reason != "breaker" || left < 50*time.Minute {
-		t.Fatalf("该恢复 u1/m2 的熔断锁: locked=%v left=%s reason=%s", locked, left, reason)
+	// 已过期的那条 (breaker) 与未知候选的记录都不该恢复。
+	again.cands["u1"].clearKind(lockLowPerf)
+	if locked, _, reason := again.cands["u1"].locked(); locked {
+		t.Fatalf("已过期 / 未知候选的记录不该恢复成活跃锁: reason=%s", reason)
 	}
-	if locked, _, reason := again.cands["u1"].locked("m3", "g1"); !locked || reason != "quota" {
-		t.Fatalf("该恢复 u1 的 g1 组锁: locked=%v reason=%s", locked, reason)
+	// 旧版本号的文件不恢复。
+	old := gateState{Version: 2, Locks: []gateLockRec{
+		{Kind: lockQuota, Upstream: "u1", UntilMs: time.Now().Add(time.Hour).UnixMilli(), Reason: lockQuota},
+	}}
+	b2, _ := json.Marshal(old)
+	if err := os.WriteFile(modelOnly, b2, 0o644); err != nil {
+		t.Fatal(err)
 	}
-	if locked, _, _ := again.cands["u1"].locked("m3", "g2"); locked {
-		t.Fatal("恢复的组锁只该管住同一个组")
+	oldVer := newBareAppCands(modelOnly, nil, "u1")
+	oldVer.loadGateState()
+	if locked, _, _ := oldVer.cands["u1"].locked(); locked {
+		t.Fatal("版本不认识的状态文件应整体忽略")
 	}
 }
 
-// 两层队列: 一个模型退避时, 另一个模型的请求照常拿到发送资格 —— 旧实现里整条队列被
-// pausedUntil 压住, 这一笔会一直等到排队超时。
+// 两层队列: 一条候选退避时, 同一调度单元下另一条候选的请求照常拿到发送资格。
 func TestModelQueueNotBlockedBySiblingBackoff(t *testing.T) {
-	c := newCand("u1")
+	s := newSched("p1", "k1", 500, 8)
+	c1, c2 := newCand(s, "u1"), newCand(s, "u2")
 	g := testGate() // 退避缺省 10s, 远大于这里的排队预算 300ms
-	c.softCap = 8
 	ctx := context.Background()
 
-	// 让 m2 进入退避。
-	if c.recordOther("m2", g) {
+	// 让 u1 的模型进入退避。
+	if c1.recordOther("bad-1", g) {
 		t.Fatal("第 1 次失败不该熔断")
 	}
-	if paused, left := c.paused("m2"); !paused || left < 9*time.Second {
-		t.Fatalf("m2 应在退避: paused=%v left=%s", paused, left)
+	if paused, left := c1.paused("bad-1"); !paused || left < 9*time.Second {
+		t.Fatalf("bad-1 应在退避: paused=%v left=%s", paused, left)
 	}
 
-	// 同一候选上的 m1: 拿到槽位后应先过流量队列、再过模型队列, 立刻放行。
+	// 同一调度单元下的 u2: 拿到槽位后应先过流量队列、再过模型队列, 立刻放行。
 	start := time.Now()
-	kind, why, _, _, ok := c.acquire(ctx, g, "m1", "")
+	kind, why, _, _, ok := c2.acquire(ctx, g, "good-1")
 	el := time.Since(start)
 	if !ok {
-		t.Fatalf("同家另一个模型不该被退避挡住: why=%s", why)
+		t.Fatalf("同单元另一条候选不该被退避挡住: why=%s", why)
 	}
 	if el > 200*time.Millisecond {
-		t.Fatalf("健康模型不该为别家模型的退避多等, 实耗 %s", el)
+		t.Fatalf("健康候选不该为别条候选的退避多等, 实耗 %s", el)
 	}
-	c.finish(kind, true)
+	c2.finish(kind, true)
 }

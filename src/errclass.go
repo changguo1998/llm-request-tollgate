@@ -1,4 +1,4 @@
-// errclass.go: 上游报错分类规则 (并发 / 额度 / 其他)。
+// errclass.go: 上游报错分类 —— providers[].error 的规则数组 (类名 + 状态码 + 关键词)。
 
 package main
 
@@ -6,39 +6,6 @@ import (
 	"encoding/json"
 	"strings"
 )
-
-type ErrRule struct {
-	Status   []int    `json:"status,omitempty"`
-	Contains []string `json:"contains,omitempty"`
-}
-
-// ErrRules 是每个上游一份的错误分类规则, 形状见 docs/providers-api.md §3.1。
-// 只保留两档会触发特殊动作的类: 额度 (锁候选 10min) 与并发 (锁超发试探 1h);
-// 调研文档里的可选 `rate` 档动作与通用兜底一致, 所以不单独建类 (配了也不生效)。
-type ErrRules struct {
-	Quota       []ErrRule `json:"quota,omitempty"`
-	Concurrency []ErrRule `json:"concurrency,omitempty"`
-}
-
-// errClass 是三类特殊限制加一类通用兜底。
-type errClass int
-
-const (
-	classOther       errClass = iota // 通用兜底: 退避与熔断
-	classConcurrency                 // 并发限制: 锁掉超发试探
-	classQuota                       // 额度限制: 锁整个候选
-)
-
-// String 输出便于日志/界面展示的类名 (额度 / 并发 / 其他)。
-func (c errClass) String() string {
-	switch c {
-	case classQuota:
-		return "quota"
-	case classConcurrency:
-		return "concurrency"
-	}
-	return "other"
-}
 
 // errMatchText 拼出关键词匹配用的文本: error.type + error.code + error.message 转小写;
 // body 不是 JSON, 或没有 error 对象 (有的上游回纯文本) 时退回整段 body
@@ -65,60 +32,37 @@ func errMatchText(body []byte) string {
 	return strings.ToLower(string(body))
 }
 
-// matchKeyword 判定规则的关键词是否命中; 没写关键词的规则恒不命中 (它只用于状态码兜底)。
-func (r ErrRule) matchKeyword(text string) bool {
-	for _, kw := range r.Contains {
-		if kw != "" && strings.Contains(text, strings.ToLower(kw)) {
-			return true
-		}
-	}
-	return false
-}
-
-// matchStatus 是关键词一条都没命中时的兜底: 只认没写关键词的纯状态码规则,
-// 写了关键词的规则不再用状态码命中 (429 这类混用码不能单凭状态码判类)。
-func (r ErrRule) matchStatus(status int) bool {
-	if len(r.Contains) > 0 {
-		return false
-	}
-	for _, s := range r.Status {
-		if s == status {
-			return true
-		}
-	}
-	return false
-}
-
-// classify 按该上游自己的规则给报错归类; 没配规则就是通用兜底。
-// 先搜关键词: 各家状态码跨版本漂移, body 文案才是稳定信号; 关键词都判不出来时,
-// 才用纯状态码规则兜底。两档里额度都先于并发 (额度不可重试, 必须先判,
-// docs/providers-api.md §3.2 第 1 条)。
-func (u *UpstreamCfg) classify(status int, body []byte) errClass {
-	if u.Errors == nil {
-		return classOther
+// classify 按该 provider 的规则数组给报错归类: 数组顺序即优先级, 第一个命中的类生效;
+// 类内是「或」—— 状态码命中任一, 或匹配文本里出现任一关键词, 都算命中该类的规则。
+// 一条规则都没命中返回空串 (通用兜底: 退避加熔断, 并记一笔未分类错误日志)。
+func (u *UpstreamCfg) classify(status int, body []byte) string {
+	if u == nil || len(u.Error) == 0 {
+		return ""
 	}
 	text := errMatchText(body)
-	for _, r := range u.Errors.Quota {
-		if r.matchKeyword(text) {
-			return classQuota
+	for _, cls := range u.Error {
+		for _, code := range cls.Codes {
+			if code == status {
+				return cls.Name
+			}
+		}
+		for _, kw := range cls.Keywords {
+			if kw != "" && strings.Contains(text, strings.ToLower(kw)) {
+				return cls.Name
+			}
 		}
 	}
-	for _, r := range u.Errors.Concurrency {
-		if r.matchKeyword(text) {
-			return classConcurrency
-		}
+	return ""
+}
+
+// classLockKind 把类名映射成锁种: 类名与锁种同名 (quota / rate / concurrency) 时上那把锁,
+// 其它类名只做分类, 动作走兜底 (退避加熔断)。
+func classLockKind(class string) string {
+	switch class {
+	case lockQuota, lockRate, lockConcurrency:
+		return class
 	}
-	for _, r := range u.Errors.Quota {
-		if r.matchStatus(status) {
-			return classQuota
-		}
-	}
-	for _, r := range u.Errors.Concurrency {
-		if r.matchStatus(status) {
-			return classConcurrency
-		}
-	}
-	return classOther
+	return ""
 }
 
 // bodySnippet 取 body 前 n 个字符用于日志, 去掉换行与回车免得把日志行撑破。

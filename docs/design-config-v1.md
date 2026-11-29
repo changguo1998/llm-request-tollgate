@@ -66,7 +66,7 @@
 | 14 | `lowperf_peak_max` | int | 5 | 低吞吐峰值门槛 |
 | 15 | `lowperf_avg_max` | int | 1 | 低吞吐平均门槛 |
 | 16 | `lowperf_rel_max` | float | 0.2 | 低吞吐相对门槛 |
-| 17 | `lowperf_ttfb_max_sec` | float | 30 | 高延迟阈值, 0 表示关闭 |
+| 17 | `lowperf_ttfb_max_sec` | float | 0 (关闭) | 高延迟阈值; 未写或任何非正值都表示关闭该项判定 |
 | 18 | `lowperf_lock_sec` | float | 300 | 低性能锁时长 |
 | 19 | `abort_timeout_sec` | float | 60 | 流式打断超时, 0 表示关闭 |
 | 20 | `lowperf_exempt` | string[] | `[]` | 低性能豁免, 带层级前缀, 见 §4.8 |
@@ -119,6 +119,8 @@
 | 5 | `max_tokens` | int | 0 | 单次输出上限, 只展示 |
 
 `GET /v1/models` 按逻辑名聚合候选对应的模型条目: 推理等级取并集后按同名优先, 两个上限取最小值。
+
+表键由生成器按模型名算: 同一真实模型名只被一家 provider 提供时, 表键就是模型名 (如 `kimi-k3`); 被多家共用时写成 `<provider>-<模型名>` (如 `deepseek-deepseek-flash` 与 `ustc-deepseek-flash`), `upstreams` 表键与之一致。因此同一个 `name` 出现在多条 `models` 记录里是正常的, 不产生告警 (§5 第 20 条)。
 
 ### 3.5 `upstreams`
 
@@ -426,10 +428,10 @@
 | 14 | `locks` 每组非空, 成员不重复, 模式三段写全, `*` 只整段通配, 引用存在, 展开后零匹配 | 报错 |
 | 15 | 同一个组名下, 一个 U 不得落进两个组 | 报错 |
 | 16 | 顶层 `*_lock_group` 写了值就必须在 `locks` 里存在 | 报错 |
-| 17 | 顶层时间参数与 `retry_backoff_sec` 元素为负 | 报错 |
+| 17 | 顶层时间参数与 `retry_backoff_sec` 元素为负 (例外: `lowperf_ttfb_max_sec` 非正值表示关闭, 不报错) | 报错 |
 | 18 | 某行 `upstreams` 没进任何 `groups` | 自动补组 (§3.6), 不报错 |
 | 19 | 自动补出的组名与显式 `groups` 键撞名 | 报错 |
-| 20 | `name` 重复 (含 `providers` / `api_keys` / `models`) | 警告 |
+| 20 | `name` 重复 (仅 `providers` / `api_keys`; `models` 的 `name` 重复属正常, 见 §3.4) | 警告 |
 | 21 | `locks` 里的组名没有被任何 `*_lock_group` 引用 | 警告 |
 
 `-check` 输出概要: 五张表各多少条, 每个 `groups` 的候选链长度, 自动补出的组名清单。
@@ -526,8 +528,8 @@
 | 1 | `upstreams[i]` 的 `id` / `base_url` / `include_usage` / `errors` | `providers[<旧 id>]`, `name` 取旧 id; `error` 由旧的两档转成数组: 旧 `quota` → 类名 `quota`, 旧 `concurrency` → 类名 `concurrency`, 关键词与状态码原样复制 (类名与锁种同名即上对应锁, §4.6 第 5 条) |
 | 2 | `auth_header` + `key_prefix` + `headers` | 合并进 `providers[].headers`: `auth_header` 对应的头写成 `key_prefix + "${key}"`, 其余头原样并入 |
 | 3 | `key_env` | `api_keys[<旧 id>-key]`, `env` 取旧 `key_env`; 只有明文 `key` 没有 `key_env` 的上游报错 (旧明文 key 不迁移) |
-| 4 | `models[]` 每条 | `models[<旧 id>-<模型 id>]`, `name` 取旧模型 id, 展示参数原样复制 |
-| 5 | `models[]` 每条 | `upstreams[<旧 id>-<模型 id>]` = `{ provider, key, model }`; 负 `priority` (停用) 的条目丢弃并列入报告 |
+| 4 | `models[]` 每条 | `models[<模型键>]`, `name` 取旧模型 id, 展示参数原样复制; 模型键口径同 §3.4: 模型 id 只被一家 provider 提供时就是模型 id, 跨 provider 共用时 `<旧 id>-<模型 id>` |
+| 5 | `models[]` 每条 | `upstreams[<模型键>]` = `{ provider, key, model }` (键与第 4 行一致); 负 `priority` (停用) 的条目丢弃并列入报告 |
 | 6 | `models[].billing` | 同一旧上游内同名 `billing` 的 U 合成 `locks.quota` 的一个组 (组名 `quota`, 与 `quota_lock_group` 缺省值一致); 没写 `billing` 的不进组 (即默认按单 U 锁) |
 | 7 | 候选链顺序 (旧 `rebuildAliases` 排序) | `groups` 数组顺序: 模型 `priority` 降序 → provider `priority` 降序 → 配置顺序 → 模型 id |
 | 8 | 旧 `groups` (组 = 别名的别名) | 按旧成员顺序展开成 U 列表后写进新 `groups`, 展开后去重 |

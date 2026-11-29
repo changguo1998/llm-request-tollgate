@@ -1,0 +1,4 @@
+{"seq": 1, "ts": "2026-01-01T10:00:00+08:00", "logical": "deepseek-flash", "upstream": "ustc", "model": "deepseek-v4-flash", "status": 200, "ms": 1200}
+{"seq": 2, "ts": "2026-01-01T10:00:05+08:00", "logical": "deepseek-flash", "upstream": "arkcp", "model": "deepseek-v4-1-flash-economy", "status": 200, "ms": 900}
+{"seq": 3, "ts": "2026-01-01T10:00:09+08:00", "logical": "glm", "upstream": "ustc", "model": "glm-5.3", "status": 200, "ms": 700}
+{"seq": 4, "ts": "2026-01-01T10:00:11+08:00", "logical": "glm", "upstream": "ustc", "model": "disabled-model", "status": 200, "ms": 500}

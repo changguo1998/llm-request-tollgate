@@ -340,7 +340,7 @@ func (o *flowObs) gateNow() (string, time.Time) {
 		return "sent", time.Time{}
 	}
 	now := time.Now()
-	if locked, left, reason := c.locked(o.model, o.group); locked {
+	if locked, left, reason := c.locked(); locked {
 		return gateName(reason), now.Add(left)
 	}
 	c.mu.Lock()
