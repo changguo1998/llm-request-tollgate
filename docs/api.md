@@ -263,8 +263,9 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
   `fail(502)` / `reject(quota 05:00)`); 观测面版本 `tollgate-state/3`.
 "- `events` 每条: `seq` / `ts` / `kind` / `req` (跨重启唯一的请求编号, 省略 = 不挂某笔请求) /
   `logical` / `upstream` / `model` / `msg`. `kind`: `stage` (请求阶段战报, 短词链
-  `from(参数) → to(参数)`: 进 sem 是 `new(逻辑名) / switch(新候选) / retry(候选) → sem(供应商)`, 之后
-  `sem → freq → queue(候选) → send → recv`) / `ok` (成功收尾 `recv → ok(200)`) /
+  `from(参数) → to(参数)`: 进 sem 是 `new(逻辑名) / switch(候选) / retry(候选) → sem(供应商(api_key))`,
+  之后 `sem(供应商(api_key)) → freq → queue(模型) → send → recv`; `msg` 里写的是显示名,
+  该供应商只有一把 api_key 时 `sem` 只写供应商名) / `ok` (成功收尾 `recv → ok(200)`) /
   `abort` (流式打断的结局 `recv → abort(r 3.5 / hist 58)`, 与 `ok` 互斥, 见 §4) /
   `error` (每段候选失败的结局: `send → fail(归类词|状态码|connection)` 或
   `sem → reject(原因)`, 请求整体结局 = 链上最后一条) / `gate` (进入退避 `backoff`) /
@@ -275,8 +276,9 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
   阶段战报与收尾带 `req` + `logical`; 锁 / 探测 / 启动没有 `req`, 消费方按 `upstream` /
   `model` 显示. 仅仅首字节慢、没有触发锁的请求不发事件. TUI 显示时把同一秒内同一请求的
   `stage` / `ok` / `error` 事件折叠成一条链 (桥接阶段去重, 取信息量更多的表达), 跨秒拆条;
-  正文用终端前景色, `fail(...)` 红字, `switch` / `retry` 黄字, 收尾词 `ok(200)` 绿字, 供应商名
-  带上游专属色, `events` 标识列的逻辑名带专属色 (按窗口内请求的结束时刻做 10min
+  正文用终端前景色, `fail(...)` 红字, `switch` / `retry` 黄字, 收尾词 `ok(200)` 绿字,
+  供应商名与 api_key 名各带专属色 (供应商一套色队列, api_key 一套, 同一家之内的 key 各
+  一色), `events` 标识列的逻辑名带专属色 (按窗口内请求的结束时刻做 10min
   高斯衰减求和排序, 同权重按字典序).
 - 其余方法返回 405.
 
@@ -288,7 +290,7 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 { "version": "1fc741d" }
 ```
 
-- `version`: 语义化版本号 (当前 `1.0.10`), 定义在 `src/version.go` 的 `var version`,
+- `version`: 语义化版本号 (当前 `1.1.0`), 定义在 `src/version.go` 的 `var version`,
   随代码变更递增 (规则见根目录 AGENTS.md); 常规构建直接用源码里的版本,
   发布构建可用 `make VERSION=x build` 覆盖注入, 都不经 make 时回退为二进制嵌入的
   git 提交号, 都拿不到写 `dev`.
