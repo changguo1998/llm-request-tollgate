@@ -309,10 +309,19 @@ func TestV1ValidateEnv(t *testing.T) {
 	}
 }
 
-// TestV1NameWarning 覆盖校验第 20 条: name 重复只告警。
+// TestV1NameWarning 覆盖校验第 20 条: name 重复只告警。models 例外 —— 同一个真实模型名
+// 由多家 provider 提供是常态, 由生成器用 <provider>-<模型名> 的表键区分, 不再告警。
 func TestV1NameWarning(t *testing.T) {
-	body := strings.Replace(v1Base, `"models": {"m1": {"name": "model-1"}}`,
-		`"models": {"m1": {"name": "model-1"}, "m2": {"name": "model-1"}}`, 1)
+	// providers 的 name 重复仍然告警
+	body := `{"providers": {
+		"p1": {"name": "same", "base_url": "https://p1.example/v1"},
+		"p2": {"name": "same", "base_url": "https://p2.example/v1"}},
+		"api_keys": {"k1": {"env": "TOLLGATE_V1_KEY_1"}, "k2": {"env": "TOLLGATE_V1_KEY_2"}},
+		"models": {"m1": {"name": "model-1"}},
+		"upstreams": {
+			"u1": {"provider": "p1", "key": "k1", "model": "m1"},
+			"u2": {"provider": "p2", "key": "k2", "model": "m1"}},
+		"groups": {"g1": ["u1", "u2"]}}`
 	c := mustLoadV1(t, body)
 	found := false
 	for _, w := range c.Warnings {
@@ -321,7 +330,17 @@ func TestV1NameWarning(t *testing.T) {
 		}
 	}
 	if !found {
-		t.Fatalf("name 重复应产生告警, 得到 %v", c.Warnings)
+		t.Fatalf("providers 的 name 重复应产生告警, 得到 %v", c.Warnings)
+	}
+
+	// models 的 name 重复不告警
+	body = strings.Replace(v1Base, `"models": {"m1": {"name": "model-1"}}`,
+		`"models": {"m1": {"name": "model-1"}, "m2": {"name": "model-1"}}`, 1)
+	c = mustLoadV1(t, body)
+	for _, w := range c.Warnings {
+		if strings.Contains(w, "name 都是") {
+			t.Fatalf("models 的 name 重复不该告警, 得到 %v", c.Warnings)
+		}
 	}
 }
 

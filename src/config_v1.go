@@ -523,8 +523,9 @@ func (c *Config) autoGroupName(u string) string {
 	return c.providerName(up.Provider) + "-" + c.keyName(up.Key) + "-" + c.modelName(up.Model)
 }
 
-// collectWarnings 是校验第 20, 21 条 (只告警): 三张表的 name 重复; locks 里有组名
-// 没被任何 *_lock_group 引用。
+// collectWarnings 是校验第 20, 21 条 (只告警): providers / api_keys 的 name 重复;
+// locks 里有组名没被任何 *_lock_group 引用。models 不在此列 —— 同一个真实模型名由多家
+// provider 提供是常态, 生成器会把它写到 <provider>-<模型名> 的表键上, 不必再告警。
 func (c *Config) collectWarnings() {
 	c.Warnings = nil
 	nameSeen := map[string]string{} // 显示名 -> 第一次出现的表键
@@ -534,7 +535,6 @@ func (c *Config) collectWarnings() {
 	}{
 		{"providers", c.providerNames()},
 		{"api_keys", c.keyNames()},
-		{"models", c.modelNames()},
 	} {
 		nameSeen = map[string]string{}
 		for _, key := range sortedKeysOf(t.names) {

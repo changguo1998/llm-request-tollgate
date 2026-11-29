@@ -12,8 +12,10 @@ scripts/gen_tollgate_config.py 与它同源, 但直接读 ~/fff/config/llm-model
 
 输出形状 (设计 docs/design-config-v1.md §2): providers / api_keys / models /
 upstreams / groups 五张表, locks 留空由手写. 规则:
-    - 每个 (provider, 模型) 一条 upstreams 记录, 表键 = <provider>-<模型 id>;
-      provider 与 api_keys 的表键同理 (<provider>-key).
+    - 每个 (provider, 模型) 一条 upstreams 记录, 表键与 models 表键同名: 模型名只被一家
+      provider 提供时就是模型名 (如 kimi-k3), 跨 provider 共用同一个模型名时写成
+      <provider>-<模型名> (如 deepseek-deepseek-flash / ustc-deepseek-flash);
+      api_keys 表键固定 <provider>-key.
     - 逻辑名与候选顺序从 --cfg 继承:
         * 旧格式配置: upstreams[].models[].alias / priority / billing (旧称 group /
           billing_group), 候选顺序 = 模型 priority 降序 -> provider priority 降序 ->
@@ -150,9 +152,42 @@ def apply_filled_level_maps(models: dict, groups: dict) -> None:
                 models[key]["thinking_level_map"] = one
 
 
-def model_key(upstream_id: str, model_id: str) -> str:
-    """v1 表键: <provider>-<模型 id> (设计 §9.3 的迁移口径, 生成器沿用)."""
-    return f"{upstream_id}-{model_id}"
+def model_keys(providers: dict) -> dict[tuple[str, str], str]:
+    """U 表键 (upstreams 与 models 两张表同名): 模型名只被一家 provider 提供时就是模型名,
+    跨 provider 共用同一个模型名时改成 <provider>-<模型名>, 因此不需要额外告警或去重后缀."""
+    counts: dict[str, int] = {}
+    usable = [
+        (str(up_id), prov)
+        for up_id, prov in providers.items()
+        if str(prov.get("apiKey", "")).lstrip("$")
+    ]
+    for _, prov in usable:
+        for model in prov.get("models", []):
+            model_id = str(model["id"])
+            counts[model_id] = counts.get(model_id, 0) + 1
+    out: dict[tuple[str, str], str] = {}
+    for up_id, prov in usable:
+        for model in prov.get("models", []):
+            model_id = str(model["id"])
+            out[(up_id, model_id)] = (
+                model_id if counts[model_id] == 1 else f"{up_id}-{model_id}"
+            )
+    return out
+
+
+def v1_key_remap(cfg: dict | None, keys: dict[tuple[str, str], str]) -> dict[str, str]:
+    """旧 U 键 -> 新 U 键: 按 (provider, 模型名) 对齐, 表键规则变了也不丢链上的候选."""
+    out: dict[str, str] = {}
+    if cfg is None or not is_v1(cfg):
+        return out
+    models = cfg.get(T_MODELS, {})
+    for old, (prov, model_link) in v1_upstream_ids(cfg).items():
+        name = str((models.get(model_link) or {}).get("name") or "")
+        for (p, model_id), new in keys.items():
+            if p == prov and model_id == name:
+                out[old] = new
+                break
+    return out
 
 
 def key_key(upstream_id: str) -> str:
@@ -233,7 +268,8 @@ def build(list_path: Path, cfg_path: Path | None) -> tuple[dict, list[str]]:
     w = weights(cfg)
     old_groups = groups_of(cfg) if not is_v1(cfg) else {}
     chains = v1_chains(cfg)
-    v1_ups = v1_upstream_ids(cfg)
+    keys = model_keys(providers)
+    remap = v1_key_remap(cfg, keys)
 
     out: dict = {T_PROVIDERS: {}, T_KEYS: {}, T_MODELS: {}, T_UPSTREAMS: {}, GROUPS_FIELD: {}}
     warnings: list[str] = []
@@ -253,7 +289,7 @@ def build(list_path: Path, cfg_path: Path | None) -> tuple[dict, list[str]]:
         out[T_KEYS][key_key(up_id)] = {"env": env}
         for model in prov.get("models", []):
             model_id = str(model["id"])
-            key = model_key(up_id, model_id)
+            key = keys[(up_id, model_id)]
             item = {"name": model_id}
             for src, dst in MODEL_PARAM_FIELDS.items():
                 if src in model:
@@ -277,9 +313,11 @@ def build(list_path: Path, cfg_path: Path | None) -> tuple[dict, list[str]]:
 
     if chains:
         # v1 输入: 候选顺序与逻辑名沿用已有 groups (链里失效的键过滤 + 告警).
+        # 表键规则变了以后旧键可能对不上, 先按 (provider, 模型名) 换成新键.
         for name, chain in chains.items():
             kept = []
             for u in chain:
+                u = remap.get(u, u)
                 if u in out[T_UPSTREAMS]:
                     kept.append(u)
                     continue
@@ -289,12 +327,18 @@ def build(list_path: Path, cfg_path: Path | None) -> tuple[dict, list[str]]:
         in_group = {u for chain in out[GROUPS_FIELD].values() for u in chain}
         for order, (up_id, prov) in enumerate(providers.items()):
             for model in prov.get("models", []):
-                key = model_key(up_id, str(model["id"]))
-                if key in in_group or key not in out[T_UPSTREAMS]:
+                key = keys.get((up_id, str(model["id"])))
+                if key is None or key in in_group or key not in out[T_UPSTREAMS]:
                     continue
                 out[GROUPS_FIELD].setdefault(str(model["id"]), []).append(key)
         if is_v1(cfg) and cfg.get(T_LOCKS):
-            out[T_LOCKS] = cfg[T_LOCKS]
+            # locks 成员里的具体 U 键同样换名; 三段模式引用的是三张表的键, 不受影响.
+            out[T_LOCKS] = {
+                group: [
+                    [remap.get(member, member) for member in one] for one in groups_
+                ]
+                for group, groups_ in cfg[T_LOCKS].items()
+            }
     else:
         # 旧格式输入 (或没有 --cfg): 按权重排候选链, 同名逻辑名归并.
         for row in sorted(rows, key=lambda r: (-r[2], -r[3], r[4])):

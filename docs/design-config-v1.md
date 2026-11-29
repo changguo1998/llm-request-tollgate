@@ -120,6 +120,8 @@
 
 `GET /v1/models` 按逻辑名聚合候选对应的模型条目: 推理等级取并集后按同名优先, 两个上限取最小值。
 
+表键由生成器按模型名算: 同一真实模型名只被一家 provider 提供时, 表键就是模型名 (如 `kimi-k3`); 被多家共用时写成 `<provider>-<模型名>` (如 `deepseek-deepseek-flash` 与 `ustc-deepseek-flash`), `upstreams` 表键与之一致。因此同一个 `name` 出现在多条 `models` 记录里是正常的, 不产生告警 (§5 第 20 条)。
+
 ### 3.5 `upstreams`
 
 一条记录 = 一条可路由候选。
@@ -429,7 +431,7 @@
 | 17 | 顶层时间参数与 `retry_backoff_sec` 元素为负 (例外: `lowperf_ttfb_max_sec` 非正值表示关闭, 不报错) | 报错 |
 | 18 | 某行 `upstreams` 没进任何 `groups` | 自动补组 (§3.6), 不报错 |
 | 19 | 自动补出的组名与显式 `groups` 键撞名 | 报错 |
-| 20 | `name` 重复 (含 `providers` / `api_keys` / `models`) | 警告 |
+| 20 | `name` 重复 (仅 `providers` / `api_keys`; `models` 的 `name` 重复属正常, 见 §3.4) | 警告 |
 | 21 | `locks` 里的组名没有被任何 `*_lock_group` 引用 | 警告 |
 
 `-check` 输出概要: 五张表各多少条, 每个 `groups` 的候选链长度, 自动补出的组名清单。

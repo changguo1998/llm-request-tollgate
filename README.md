@@ -277,8 +277,10 @@ sum(exp(-((结束时刻-当前时刻)/10min)^2)); 按权重降序分配, 同权�
 `fff-update-*-llm-list.py` 维护; 模型条目只带模型参数, 如 contextWindow / maxTokens /
 thinkingLevelMap / reasoning) 与 `llm-models-droplist.json` (精确匹配黑名单), 然后:
 
-- 每个 (provider, 模型) 一条 `upstreams` 记录, 表键 `<provider>-<模型 id>`; `api_keys` 表键
-  `<provider>-key`, `env` 取 store 的 `apiKey` 占位符名; 认证头写成
+- 每个 (provider, 模型) 一条 `upstreams` 记录, 表键与 `models` 表键同名: 模型名只被一家
+  provider 提供时就是模型名 (如 `kimi-k3`), 跨 provider 共用同一个模型名时写成
+  `<provider>-<模型名>` (如 `deepseek-deepseek-flash` / `ustc-deepseek-flash`); `api_keys`
+  表键 `<provider>-key`, `env` 取 store 的 `apiKey` 占位符名; 认证头写成
   `"Authorization": "Bearer ${key}"` 模板。
 - `groups` 的逻辑名与链序从现有配置继承: 已有 v1 配置沿用它 `groups` 的链序 (失效候选去掉
   并告警), 未进组的候选按模型 id 单列一组; 从旧格式配置继承时按旧 `priority` 降序与 `alias`
