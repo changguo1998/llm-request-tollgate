@@ -355,8 +355,10 @@ func TestFlowTryCells(t *testing.T) {
 	if got := m.flowRows()[0][1]; got != tuiGreen+"m1"+tuiReset {
 		t.Errorf("逻辑名应带专属色, 得到 %q", got)
 	}
-	if got := m.flowRows()[0][0]; got != "101" {
-		t.Errorf("编号列不上色, 得到 %q", got)
+	// 编号列与第 2 页共用一套排序下标: 内存里有这个编号就按同一套颜色上色。
+	m.events = []routeEvent{{Req: 101}, {Req: 102}}
+	if got, want := m.flowRows()[0][0], reqLabel(101, m.reqRanks()); got != want {
+		t.Errorf("编号列应取与第 2 页同一套颜色 %q, 得到 %q", want, got)
 	}
 	// 流式请求在逻辑名后标 ~, 非流式不带。
 	fs := f

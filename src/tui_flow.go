@@ -39,6 +39,7 @@ func (m *tuiModel) flowRows() [][]string {
 func (m *tuiModel) flowLines() []flowLine {
 	flows := append([]flow(nil), m.pulse.Active...)
 	sort.Slice(flows, func(i, j int) bool { return flows[i].ID > flows[j].ID })
+	ranks := m.reqRanks() // 编号后两位的颜色: 与第 2 页同一套排序下标 (按内存记录算)
 	out := make([]flowLine, 0, len(flows))
 	for _, f := range flows {
 		tries := f.Tries
@@ -54,7 +55,7 @@ func (m *tuiModel) flowLines() []flowLine {
 				if f.Stream {
 					name += "~"
 				}
-				ln.head = []string{strconv.FormatUint(f.ID, 10), name}
+				ln.head = []string{reqLabel(f.ID, ranks), name}
 			} else {
 				ln.head = []string{"", ""} // 回退行: 标识列留空
 			}

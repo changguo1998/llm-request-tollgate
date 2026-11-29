@@ -34,7 +34,7 @@ func (c *tuiCanvas) splitLines() []string {
 // 专属色 (见 logicalName / colorEventBody)。
 func (m *tuiModel) drawEvents(c *tuiCanvas, body int) {
 	rows := m.mergedEventRows()
-	ranks := reqRanks(rows)
+	ranks := m.reqRanks()
 	out := make([][]string, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, []string{
@@ -280,17 +280,24 @@ func (m *tuiModel) eventWho(e routeEvent, ranks map[uint64]int) string {
 	return "-"
 }
 
-// reqRanks 把当前屏上的请求编号从小到大排序, 给出「编号 -> 下标」查表 (后两位的颜色按这个
-// 下标取): req=0 (不挂请求的锁 / 探测 / 启动事件) 不进表, 重复编号只占一个下标。
-func reqRanks(rows []routeEvent) map[uint64]int {
-	seen := make(map[uint64]bool, len(rows))
-	nums := make([]uint64, 0, len(rows))
-	for _, r := range rows {
-		if r.Req == 0 || seen[r.Req] {
+// reqRanks 是内存里记录的事件算出的「编号 -> 排序下标」查表: 编号后两位的颜色按这个下标取。
+// 基准是内存里的事件记录而不是当前显示的行, 所以滚动、文本筛选、时间范围筛选都不改颜色;
+// 新事件进来把老记录挤出缓冲区时, 下标才会跟着变 (每帧重算, 不落盘)。
+func (m *tuiModel) reqRanks() map[uint64]int {
+	return rankNumbers(m.events)
+}
+
+// rankNumbers 把一串事件里的请求编号去重后从小到大排序, 给出「编号 -> 下标」:
+// req=0 (不挂请求的锁 / 探测 / 启动事件) 不进表, 重复编号只占一个下标。
+func rankNumbers(evs []routeEvent) map[uint64]int {
+	seen := make(map[uint64]bool, len(evs))
+	nums := make([]uint64, 0, len(evs))
+	for _, e := range evs {
+		if e.Req == 0 || seen[e.Req] {
 			continue
 		}
-		seen[r.Req] = true
-		nums = append(nums, r.Req)
+		seen[e.Req] = true
+		nums = append(nums, e.Req)
 	}
 	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
 	ranks := make(map[uint64]int, len(nums))

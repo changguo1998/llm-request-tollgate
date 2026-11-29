@@ -171,12 +171,12 @@ func TestEventWhoLogicalColor(t *testing.T) {
 	}
 }
 
-// 请求编号后两位按编号排序后的下标上色: 相邻编号拿到不同颜色, 分钟基数那段保持前景色;
-// 同一屏里编号乱序也按数值排序取下标。
+// 请求编号后两位按内存记录里的编号排序下标上色: 相邻编号拿到不同颜色, 分钟基数那段保持
+// 前景色; 记录乱序也按数值排序取下标。
 func TestEventWhoReqColor(t *testing.T) {
 	m := newTUIModel("cfg")
 	rows := []routeEvent{{Req: 300}, {Req: 102}, {Req: 101}, {}, {Req: 102}}
-	ranks := reqRanks(rows)
+	ranks := rankNumbers(rows)
 	for req, want := range map[uint64]int{101: 0, 102: 1, 300: 2} {
 		if got := ranks[req]; got != want {
 			t.Errorf("编号 %d 的下标应为 %d, 得到 %d (表 %v)", req, want, got, ranks)
@@ -198,6 +198,47 @@ func TestEventWhoReqColor(t *testing.T) {
 	if want := numberColor(3) + "7" + tuiReset; short != want {
 		t.Errorf("两位数编号应整串上色 %q, 得到 %q", want, short)
 	}
+}
+
+// 排序下标按内存里的事件记录算, 不跟着显示走: 滚动与筛选都不改颜色; 事件记录里没有的
+// 编号 (比如时间范围筛选读回来的老记录) 不上色。
+func TestReqRanksStableAcrossViews(t *testing.T) {
+	m := newTUIModel("cfg")
+	m.events = []routeEvent{{Req: 300}, {Req: 101}, {Req: 102}}
+	base := m.reqRanks()
+	if base[101] != 0 || base[102] != 1 || base[300] != 2 {
+		t.Fatalf("内存记录的排序下标不对: %v", base)
+	}
+	// 时间范围筛选把显示数据换成日志读回的行, 下标表不变。
+	m.ev.from = time.Now().Add(-time.Hour)
+	m.ev.rows = []routeEvent{{Req: 101}, {Req: 102}}
+	if got := m.reqRanks(); !eqRanks(got, base) {
+		t.Errorf("切换时间范围后下标表不该变: %v -> %v", base, got)
+	}
+	// 文本筛选只改显示行, 下标表不变。
+	m.ev.text = "ok"
+	if got := m.reqRanks(); !eqRanks(got, base) {
+		t.Errorf("文本筛选后下标表不该变: %v -> %v", base, got)
+	}
+	// 第 1 页与第 2 页用同一套下标: 进行中的请求也按同一编号取同一色。
+	f := flow{ID: 102, Logical: "g1"}
+	m.pulse.Active = []flow{f}
+	if got, want := m.flowLines()[0].head[0], reqLabel(102, base); got != want {
+		t.Errorf("第 1 页编号应取同一套颜色 %q, 得到 %q", want, got)
+	}
+}
+
+// eqRanks 比两张「编号 -> 下标」表是否一致。
+func eqRanks(a, b map[uint64]int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
 }
 
 // 逻辑名名单按配置里的逻辑名 (含组名) 字典序缓存; 分色按权重降序, 无请求时按字典序垫底。
