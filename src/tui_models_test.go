@@ -417,3 +417,49 @@ func TestPerfTtfbFourValueStats(t *testing.T) {
 		t.Errorf("性能四段应为 最近100/短均150/长均200/峰300, 得到 %q", got)
 	}
 }
+
+// 模型表的 上游/模型 格用观测面给的显示名 (§6 第 4 行), 上游一段仍上专属色;
+// 没有显示名 (只有日志行 / 老对端) 时退回 表键/模型名。
+func TestModelTableRowDisplayName(t *testing.T) {
+	m := newTUIModel("cfg")
+	m.upColors = map[string]string{"u111": "\x1b[36m"}
+	r := &modelRow{up: "u111", model: "deepseek-v4"}
+	if got, want := m.upModelCell(r), "\x1b[36mu111\x1b[0m/deepseek-v4"; got != want {
+		t.Errorf("没有显示名时应退回 表键/模型名 %q, 得到 %q", want, got)
+	}
+	r.display = "provider-1(key-1)/model-name-1"
+	if got, want := m.upModelCell(r), "\x1b[36mprovider-1(key-1)\x1b[0m/model-name-1"; got != want {
+		t.Errorf("有显示名时应用显示名 %q, 得到 %q", want, got)
+	}
+	// 观测面明细里的 display 会带进聚合行。
+	m.pulse.Cands = []candView{{ID: "p1/k1", Models: []candModelLock{
+		{Upstream: "u111", Model: "deepseek-v4", Display: "provider-1(key-1)/model-name-1", Queue: 2},
+	}}}
+	rows := m.modelRows()
+	if len(rows) != 1 || rows[0].display != "provider-1(key-1)/model-name-1" {
+		t.Fatalf("观测面的显示名应带进模型行: %+v", rows)
+	}
+}
+
+// 只因为有锁才出现的候选行不占版面 (§6 第 8 行): 锁信息在上游表的锁种列里看。
+func TestModelTableHidesLockOnlyRows(t *testing.T) {
+	m := newTUIModel("cfg")
+	m.pulse.Cands = []candView{{ID: "p1/k1", Models: []candModelLock{
+		{Upstream: "u1", Model: "m1", LeftMs: 300000, Why: "breaker"}, // 只有锁: 不显示
+		{Upstream: "u2", Model: "m2", Queue: 1},                       // 有排队: 显示
+	}}}
+	rows := m.modelRows()
+	for _, r := range rows {
+		switch r.up {
+		case "u1":
+			t.Errorf("只有锁的候选行不该进模型表: %+v", r)
+		case "u2":
+			if r.display != "" && r.Queue != 1 {
+				t.Errorf("有排队的行应保留状态: %+v", r)
+			}
+		}
+	}
+	if len(rows) != 1 {
+		t.Fatalf("应只剩 1 行 (u2), 得到 %d 行: %+v", len(rows), rows)
+	}
+}

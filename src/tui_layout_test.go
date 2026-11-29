@@ -652,7 +652,7 @@ func TestFlowModelTables(t *testing.T) {
 		Models: []candModelLock{
 			{Upstream: "ustc", Model: "deepseek-flash", Queue: 2},
 			{Upstream: "ustc", Model: "glm-5.3", PausedMs: 20000, Fails: 3},
-			{Upstream: "ustc", Model: "kimi-k3", LeftMs: 300000, Why: "breaker"},
+			{Upstream: "ustc", Model: "kimi-k3", Queue: 1, LeftMs: 300000, Why: "breaker"},
 		},
 	}}
 	// 加一条用过行: 没用的候选行统计格留空, 但整表只要有一行带数据, Token / 首字节 /
@@ -938,9 +938,9 @@ func TestColorStandard(t *testing.T) {
 		ID: "ustc", LockMs: 600000, Probing: true,
 		Groups: []candGroup{{Name: lockQuota, LockMs: 600000}, {Name: lockLowPerf, LockMs: 120000}},
 		Models: []candModelLock{
-			{Model: "m1", PausedMs: 8000, LeftMs: 300000, Fails: 2}, // 熔断锁 (没写 why = 红)
-			{Model: "m2", LeftMs: 300000, Why: lowPerfReason},       // 低性能锁 (黄)
-			{Model: "m3", LeftMs: 300000, Why: "breaker"},           // 熔断锁 (红)
+			{Model: "m1", PausedMs: 8000, LeftMs: 300000, Fails: 2},     // 熔断锁 (没写 why = 红)
+			{Model: "m2", Queue: 1, LeftMs: 300000, Why: lowPerfReason}, // 低性能锁 (黄)
+			{Model: "m3", Queue: 1, LeftMs: 300000, Why: "breaker"},     // 熔断锁 (红)
 		},
 	}}
 	m.routes = map[string]*routeRow{

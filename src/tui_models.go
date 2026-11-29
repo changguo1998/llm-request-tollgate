@@ -277,7 +277,7 @@ func (m *tuiModel) modelRouteLines(rows []*modelRow) []modelLine {
 		// 与 modelCols 的顺序一一对应 (colKeep 按下标裁列)。首列不含 marker
 		// (marker 是行前缀, 不占列宽, 见 drawModelTable)。
 		cells := []string{
-			m.upModel(r.up, r.model),
+			m.upModelCell(r),
 			strconv.Itoa(r.Queue), paused, lock,
 			// 缓存命中与总 token 合成一格 (cached/total)。
 			token, ttfb, perf, age,
@@ -285,6 +285,20 @@ func (m *tuiModel) modelRouteLines(rows []*modelRow) []modelLine {
 		lines = append(lines, modelLine{logical: r.logical, up: r.up, model: r.model, marker: marker, cells: cells})
 	}
 	return lines
+}
+
+// upModelCell 画模型表的 上游/模型 格 (§6 第 4 行): 观测面给了显示名
+// (provider-1(key-1)/model-name-1) 就用它, 上游一段仍上它的专属色; 只有日志行 (没有
+// 观测面状态) 时退回 表键/模型名。
+func (m *tuiModel) upModelCell(r *modelRow) string {
+	head, tail, ok := strings.Cut(r.display, "/")
+	if !ok {
+		return m.upModel(r.up, r.model)
+	}
+	if c := m.upColors[r.up]; c != "" {
+		return c + head + tuiReset + "/" + tail
+	}
+	return head + "/" + tail
 }
 
 // modelGroupHeader 是模型表的分组标题: 逻辑名 (专属色) + 有粘性偏好时的剩余倒计时
@@ -605,6 +619,9 @@ func modelCols() []tuiCol {
 // 按 逻辑名/上游/模型 拆分, 同一上游/模型被多个逻辑名引用时各归各的组)。
 type modelRow struct {
 	logical, up, model string
+	// display 是观测面给的候选显示名 provider-1(key-1)/model-name-1 (§6 第 4 行);
+	// 老对端没给时为空, 画的时候退回 表键/模型名。
+	display            string
 	Queue, Fails       int
 	PausedMs, LockMs   int64
 	LockWhy            string // 模型锁原因 (breaker / lowperf): 倒计时按它分色
@@ -620,11 +637,12 @@ type modelRow struct {
 	forced bool
 }
 
-// blank 判断这一行是否全无数据: 队列 / 退避 / 熔断 / 请求 / 错误 / 换候选 /
-// Token / 首字节 / 吞吐都是 0 或 -, 且没有最近请求时间。连错计数 (fails) 不算显示理由:
+// blank 判断这一行是否全无数据: 队列 / 退避 / 请求 / 错误 / 换候选 / Token / 首字节 /
+// 吞吐都是 0 或 -, 且没有最近请求时间。锁 (熔断 / 低性能) 不算显示理由 (§6 第 8 行):
+// 只因为有锁才出现的 U 不占行, 锁状态在上游表的锁种列里看。连错计数 (fails) 同样不算:
 // 它只在成功服务时清零, 可能只是残留几天前的一次失败, 表里也没有它的列。
 func (r *modelRow) blank() bool {
-	return r.Queue == 0 && r.PausedMs == 0 && r.LockMs == 0 &&
+	return r.Queue == 0 && r.PausedMs == 0 &&
 		r.Reqs == 0 && r.Errs == 0 && r.Fallbacks == 0 &&
 		r.Total == 0 && r.Cached == 0 && len(r.TtfbPts) == 0 &&
 		len(r.PerfPts) == 0 &&
@@ -797,6 +815,9 @@ func (m *tuiModel) mergeCandRows(by modelRowIndex, owners map[string][]string) {
 func applyCandState(r *modelRow, md candModelLock) {
 	r.Queue, r.Fails, r.PausedMs, r.LockMs = md.Queue, md.Fails, md.PausedMs, md.LeftMs
 	r.LockWhy = md.Why
+	if md.Display != "" {
+		r.display = md.Display
+	}
 }
 
 // sortModelRows 组间: 有逻辑名的按组内最近请求时间降序 (常用的在前), 空逻辑名 (只观测面)
