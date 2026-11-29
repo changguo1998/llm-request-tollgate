@@ -52,36 +52,38 @@ func (m *tuiModel) provRanks() map[string][2]int {
 	return m.provRank
 }
 
-// namedGroupCount 数一行里有名记账组的个数 (默认组不算, 它固定在「记账」列)。
-func namedGroupCount(groups []candGroup) int {
-	n := 0
-	for _, g := range groups {
-		if g.Name != defaultGroup {
-			n++
+// upstreamLockKinds 收集上游表要铺开的锁列: 取各行锁着的锁种并集, 按锁种固定顺序排,
+// 同一锁种在所有行占同一列 (只有打通了锁的行才给它一列, 没有锁时上游表就是四列)。
+func upstreamLockKinds(cands []candView) []string {
+	seen := map[string]bool{}
+	for _, c := range cands {
+		for _, g := range c.Groups {
+			seen[g.Name] = true
 		}
 	}
-	return n
+	kinds := make([]string, 0, len(seen))
+	for _, k := range lockKinds {
+		if seen[k] {
+			kinds = append(kinds, k)
+		}
+	}
+	return kinds
 }
 
-// groupCell 画一个记账组: 未锁 = 绿色组名 (默认组写 -), 额度锁内 = 组名后接同色倒计时
-// (先说明是哪个组, 再写还要等多久; 名字与倒计时都用额度锁的浅红)。默认组没有要写出的
-// 名字, 锁上时只写倒计时。
-func groupCell(g candGroup, isDefault bool) string {
-	if g.LockMs > 0 {
-		if isDefault {
-			return colorDur(g.LockMs, tuiRedBright)
-		}
-		return tuiRedBright + g.Name + " " +
-			durStr(time.Duration(g.LockMs)*time.Millisecond) + tuiReset
+// lockCell 画一格锁状态 (§6 第 5 行): 锁着 = 剩余时间 (低性能锁黄字, 其余锁种红字),
+// 没锁 = 空串 —— 列标题写着锁种, 这一格只在真锁着的时候有内容。
+func lockCell(kind string, lockMs int64) string {
+	if lockMs <= 0 {
+		return ""
 	}
-	if isDefault {
-		return "-"
+	if kind == lockLowPerf {
+		return colorDur(lockMs, tuiYell)
 	}
-	return tuiGreen + g.Name + tuiReset
+	return colorDur(lockMs, tuiRedBright)
 }
 
 // drawModelsBody 把模型视角的两张表画在第 1 页最上面, 与下面的请求表一起滚动: 先上游
-// 状态 (并发 / 排队 / 错误 / 记账组锁), 再列 上游/模型 的队列与路由聚合。两张表
+// 状态 (并发 / 排队 / 错误 / 各锁种剩余时间), 再列 上游/模型 的队列与路由聚合。两张表
 // 不画标题 (列名行保留), 表与表之间空一行; 上游表只出现实际上游, 模型表在逻辑名
 // 最近用过时把它名下配置的全部候选都铺开 (未用行全 0 / - 也占位); 第二张
 // 表每个逻辑名先来一行标题 (逻辑名 + 粘性倒计时), 只列最近用过的逻辑名。返回光标所在的
@@ -102,22 +104,16 @@ func (m *tuiModel) drawModelsBody(full *tuiCanvas) int {
 	return line
 }
 
-// drawUpstreamTable 画第 1 张表: 上游状态 (并发 / 排队 / 错误 / 记账组锁)。
-// 记账列: 第一列固定是「记账」(默认组), 后面按各行自己声明的组铺开, 列标题留空;
-// 列数取各行组数的最大值, 组少的行后面留空。光标格反显, 返回它的显示行 (本表在画布里
+// drawUpstreamTable 画第 1 张表: 上游状态 (并发 / 排队 / 错误 / 各锁种)。锁列取所有行
+// 锁着的锁种并集, 同一锁种在所有行占同一列。光标格反显, 返回它的显示行 (本表在画布里
 // 的绝对行号, -1 = 光标不在这张表)。
 func (m *tuiModel) drawUpstreamTable(c *tuiCanvas, cands []candView, cur flowCursor, has bool) int {
-	maxNamed := 0
-	for _, cand := range cands {
-		if n := namedGroupCount(cand.Groups); n > maxNamed {
-			maxNamed = n
-		}
-	}
+	kinds := upstreamLockKinds(cands)
 	rows := make([][]string, 0, len(cands))
 	for _, cand := range cands {
-		rows = append(rows, m.upstreamRow(cand, maxNamed))
+		rows = append(rows, m.upstreamRow(cand, kinds))
 	}
-	cols, vis := tableLayout(upstreamCols(maxNamed), rows, c.cols)
+	cols, vis := tableLayout(upstreamCols(kinds), rows, c.cols)
 	head := c.countLines()
 	c.line(tableHead(cols, vis))
 	if len(rows) == 0 {
@@ -126,7 +122,7 @@ func (m *tuiModel) drawUpstreamTable(c *tuiCanvas, cands []candView, cur flowCur
 	curLine := -1
 	for i, r := range rows {
 		if has && cur.table == 0 && cur.up == cands[i].ID {
-			r = markCell(r, upstreamCell(cur, cands[i]))
+			r = markCell(r, upstreamCell(cur, kinds))
 			curLine = head + 1 + i
 		}
 		c.line(tuiIndent + strings.Join(alignRow(cols, r, vis), tuiColSep))
@@ -134,24 +130,14 @@ func (m *tuiModel) drawUpstreamTable(c *tuiCanvas, cands []candView, cur flowCur
 	return curLine
 }
 
-// upstreamCell 是光标在上游行里的格下标: 0 = 上游名, 4 = 默认组, 5+ = 命名的记账组
+// upstreamCell 是光标在上游行里的格下标: 0 = 上游名, 4+ = 某个锁种的锁列
 // (中间三列并发 / 排队 / 错误不可选)。
-func upstreamCell(c flowCursor, cand candView) int {
+func upstreamCell(c flowCursor, kinds []string) int {
 	if c.name {
 		return 0
 	}
-	if c.group == defaultGroup {
-		return 4
-	}
-	i := 1
-	for _, g := range cand.Groups {
-		if g.Name == defaultGroup {
-			continue
-		}
-		if g.Name == c.group {
-			return 4 + i
-		}
-		i++
+	if i := indexOfStr(kinds, c.group); i >= 0 {
+		return 4 + i
 	}
 	return 0
 }
@@ -167,52 +153,60 @@ func markCell(row []string, i int) []string {
 	return out
 }
 
-// upstreamRow 拼上游表的一行: 并发 (试探另标 +1) / 排队 (带下一个发车时刻) /
-// 错误 / 默认组与命名记账组的锁; 组少时补空, 让各行列数一致。
-func (m *tuiModel) upstreamRow(cand candView, maxNamed int) []string {
-	conc := strconv.Itoa(cand.InFlight)
-	if cand.Probing {
-		conc += tuiYell + "(+1)" + tuiReset // 试探不占槽位, 单独标出来
-	}
-	conc += "/" + strconv.Itoa(cand.SoftCap)
+// upstreamRow 拼上游表的一行: 上游名 (§6 显示名, 不是表键) / 当前并发上限 /
+// 排队 (带下一个发车时刻) / 错误 / 各锁种的剩余时间; 没锁的锁种格留空, 各行列数一致。
+func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
+	// 并发列只显示当前上限一个数 (§6 第 2 行): 在飞数与试探标记都不在这里, 声明值只在
+	// 第 3 页的设置页看。
+	conc := strconv.Itoa(cand.SoftCap)
 	queue := strconv.Itoa(cand.Queue)
 	if cand.Queue > 0 && cand.NextMs > 0 {
 		// 排队的下一个发车时刻直接跟在队数后面 (1/1.0s), 不加方括号: 省两格且列宽稳定。
 		queue += "/" + durStr(time.Duration(cand.NextMs)*time.Millisecond)
 	}
-	var def candGroup
-	var named []candGroup
+	left := make(map[string]int64, len(cand.Groups))
 	for _, g := range cand.Groups {
-		if g.Name == defaultGroup {
-			def = g
-		} else {
-			named = append(named, g)
-		}
+		left[g.Name] = g.LockMs
 	}
-	row := []string{m.upName(cand.ID), conc, queue, colorCount(cand.ErrStrk), groupCell(def, true)}
-	for _, g := range named {
-		row = append(row, groupCell(g, false))
-	}
-	for len(row) < 5+maxNamed {
-		row = append(row, "")
+	row := []string{m.schedName(cand), conc, queue, colorCount(cand.ErrStrk)}
+	for _, k := range kinds {
+		row = append(row, lockCell(k, left[k]))
 	}
 	return row
 }
 
-// upstreamCols 是上游表的列: 前 5 列固定, 命名记账组各占一列 (空标题)。
-// 这张表按机构 (供应商) 聚合状态, 首列写供应商 id。
-func upstreamCols(maxNamed int) []tuiCol {
+// schedName 是上游表首列的调度单元名: 显示名 provider-1(key-1) (§6 第 1 行), 并上该行
+// 的专属色 (颜色按表键 ID 分配, 与其它页的 上游/模型 格同色)。老对端没给 display 时
+// 退回表键, 免得首列空着。
+func (m *tuiModel) schedName(cand candView) string {
+	name := cand.Display
+	if name == "" {
+		name = cand.ID
+	}
+	if c := m.upColors[cand.ID]; c != "" {
+		return c + name + tuiReset
+	}
+	return name
+}
+
+// upstreamCols 是上游表的列: 前 4 列固定 (上游名 / 并发 / 排队 / 错误), 后面每个在锁的
+// 锁种各占一列, 列标题写锁种 (§6 第 5 行)。
+func upstreamCols(kinds []string) []tuiCol {
 	cols := []tuiCol{
 		{"供应商", tuiWidth("供应商"), true, false, 4},
-		// 并发列基准 8 格: 容得下 "3(+1)/10" 这种带超发试探标记的写法。
-		{"并发", 8, true, true, 2},
+		// 并发列只放当前上限一个数 (§6 第 2 行): 基准 3 格够写三位数, 更大的上限按内容撑宽。
+		{"并发", 3, true, true, 2},
 		// 排队列最小 6 格: 容得下 "1/1.0s" 这种带等节拍的写法, 不被压成半截。
 		{"排队", 6, true, true, 1},
 		{"错误", tuiWidth("错误"), true, true, 2},
-		{"记账", tuiWidth("记账"), true, false, 3},
 	}
-	for i := 0; i < maxNamed; i++ {
-		cols = append(cols, tuiCol{"", 0, true, false, 3})
+	for _, k := range kinds {
+		// 锁列最小 5 格: 容得下 mm:ss, 锁种名更长时按名字撑宽。
+		w := 5
+		if n := tuiWidth(k); n > w {
+			w = n
+		}
+		cols = append(cols, tuiCol{k, w, true, false, 3})
 	}
 	return cols
 }
@@ -773,12 +767,14 @@ func (m *tuiModel) loadAliasIndex() aliasIndex {
 // mergeCandRows 把观测面的队列 / 锁状态补进索引, 已有同 上游/模型 的行 (任意逻辑名)
 // 一起更新; 窗口内没有日志行时按配置归属补到每个引用者; 配置里也没有的 (上游/模型)
 // 落空逻辑名组, 只带观测面状态、垫在最末。
+// 观测面的 cand 行是调度单元 (provider/key), 明细里的 Upstream 才是候选 (U) 键 ——
+// 配置候选链与日志聚合都用 U 键, 归属与合并一律按明细里的 U 键走。
 func (m *tuiModel) mergeCandRows(by modelRowIndex, owners map[string][]string) {
 	for _, cand := range m.pulse.Cands {
 		for _, md := range cand.Models {
 			found := false
 			for _, r := range by {
-				if r.up == cand.ID && r.model == md.Model {
+				if r.up == md.Upstream && r.model == md.Model {
 					applyCandState(r, md)
 					found = true
 				}
@@ -786,12 +782,12 @@ func (m *tuiModel) mergeCandRows(by modelRowIndex, owners map[string][]string) {
 			if found {
 				continue
 			}
-			logs := owners[cand.ID+"\x00"+md.Model]
+			logs := owners[md.Upstream+"\x00"+md.Model]
 			if len(logs) == 0 {
 				logs = []string{""}
 			}
 			for _, logical := range logs {
-				applyCandState(by.get(logical, cand.ID, md.Model), md)
+				applyCandState(by.get(logical, md.Upstream, md.Model), md)
 			}
 		}
 	}

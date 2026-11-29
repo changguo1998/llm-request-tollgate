@@ -103,8 +103,13 @@ func (c *cand) paused(model string) (bool, time.Duration) {
 
 // lockedIn 是锁查询的加锁版实现: 按锁种固定顺序找第一把挡路的锁。调用方必须持有
 // c.mu (acquire 与队列里的检查都走它)。
+// concurrency 锁不算挡路的锁: 它只抑制调度单元的试探笔, 请求本身照常按当前上限排队
+// (设计 §4.4 第 6 条), 由 acquireSlot 读 sched.concLocked 判断。
 func (c *cand) lockedIn(now time.Time) (bool, time.Duration, string) {
 	for _, kind := range lockKinds {
+		if kind == lockConcurrency {
+			continue
+		}
 		l, ok := c.locks[kind]
 		if !ok {
 			continue

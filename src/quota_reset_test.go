@@ -146,7 +146,7 @@ func TestProxyQuotaLockUsesParsedReset(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":{"message":"Rate limit exceeded for api_key: abc123. Limit type: requests. Remaining: 0. Limit resets at: `+reset+`","type":"throttling_error"}}`)
 	}))
 	defer up.Close()
-	rules := &ErrRules{Quota: []ErrRule{{Status: []int{429}, Contains: []string{"Limit resets at"}}}}
+	rules := []ErrClass{{Name: lockQuota, Codes: []int{429}, Keywords: []string{"Limit resets at"}}}
 	app := newTestApp(t, up.URL, GateCfg{IntervalMs: 5, SemWaitMs: 200, QueueWaitMs: 200}, rules)
 	proxy := httptest.NewServer(app)
 	defer proxy.Close()
@@ -155,7 +155,7 @@ func TestProxyQuotaLockUsesParsedReset(t *testing.T) {
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("应透传上游 429, 实为 %d", status)
 	}
-	locked, left, reason := app.cands["u1"].locked("real-1", "")
+	locked, left, reason := app.cands["u1"].locked()
 	if !locked || reason != "quota" {
 		t.Fatalf("命中额度规则后该组应被锁: locked=%v reason=%s", locked, reason)
 	}
@@ -173,7 +173,7 @@ func TestProxyQuotaLockUsesResetHeader(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":{"message":"quota exceeded","type":"throttling_error"}}`)
 	}))
 	defer up.Close()
-	rules := &ErrRules{Quota: []ErrRule{{Status: []int{429}, Contains: []string{"quota exceeded"}}}}
+	rules := []ErrClass{{Name: lockQuota, Codes: []int{429}, Keywords: []string{"quota exceeded"}}}
 	app := newTestApp(t, up.URL, GateCfg{IntervalMs: 5, SemWaitMs: 200, QueueWaitMs: 200}, rules)
 	proxy := httptest.NewServer(app)
 	defer proxy.Close()
@@ -182,7 +182,7 @@ func TestProxyQuotaLockUsesResetHeader(t *testing.T) {
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("应透传上游 429, 实为 %d", status)
 	}
-	locked, left, reason := app.cands["u1"].locked("real-1", "")
+	locked, left, reason := app.cands["u1"].locked()
 	if !locked || reason != "quota" {
 		t.Fatalf("命中额度规则后该组应被锁: locked=%v reason=%s", locked, reason)
 	}
@@ -200,7 +200,7 @@ func TestProxyQuotaLockLongReset(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":{"code":"AccountQuotaExceeded","message":"You have exceeded the weekly usage quota. It will reset at `+reset+`. We recommend upgrading your plan.","param":"","type":"TooManyRequests"}}`)
 	}))
 	defer up.Close()
-	rules := &ErrRules{Quota: []ErrRule{{Status: []int{429}, Contains: []string{"It will reset at"}}}}
+	rules := []ErrClass{{Name: lockQuota, Codes: []int{429}, Keywords: []string{"It will reset at"}}}
 	app := newTestApp(t, up.URL, GateCfg{IntervalMs: 5, SemWaitMs: 200, QueueWaitMs: 200}, rules)
 	proxy := httptest.NewServer(app)
 	defer proxy.Close()
@@ -209,7 +209,7 @@ func TestProxyQuotaLockLongReset(t *testing.T) {
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("应透传上游 429, 实为 %d", status)
 	}
-	locked, left, reason := app.cands["u1"].locked("real-1", "")
+	locked, left, reason := app.cands["u1"].locked()
 	if !locked || reason != "quota" {
 		t.Fatalf("命中额度规则后该组应被锁: locked=%v reason=%s", locked, reason)
 	}
@@ -227,7 +227,7 @@ func TestProxyQuotaLockFallsBackOnOutOfBounds(t *testing.T) {
 		_, _ = io.WriteString(w, `{"error":{"message":"Rate limit exceeded. Limit resets at: `+far+`","type":"throttling_error"}}`)
 	}))
 	defer up.Close()
-	rules := &ErrRules{Quota: []ErrRule{{Status: []int{429}, Contains: []string{"Limit resets at"}}}}
+	rules := []ErrClass{{Name: lockQuota, Codes: []int{429}, Keywords: []string{"Limit resets at"}}}
 	app := newTestApp(t, up.URL, GateCfg{IntervalMs: 5, SemWaitMs: 200, QueueWaitMs: 200}, rules)
 	proxy := httptest.NewServer(app)
 	defer proxy.Close()
@@ -236,7 +236,7 @@ func TestProxyQuotaLockFallsBackOnOutOfBounds(t *testing.T) {
 	if status != http.StatusTooManyRequests {
 		t.Fatalf("应透传上游 429, 实为 %d", status)
 	}
-	locked, left, reason := app.cands["u1"].locked("real-1", "")
+	locked, left, reason := app.cands["u1"].locked()
 	if !locked || reason != "quota" {
 		t.Fatalf("命中额度规则后该组应被锁: locked=%v reason=%s", locked, reason)
 	}
@@ -271,7 +271,7 @@ func TestProxyBreakerUsesParsedRecovery(t *testing.T) {
 	if status != http.StatusServiceUnavailable {
 		t.Fatalf("应透传上游 503, 实为 %d", status)
 	}
-	locked, left, reason := app.cands["u1"].locked("real-1", "")
+	locked, left, reason := app.cands["u1"].locked()
 	if !locked || reason != "breaker" {
 		t.Fatalf("连续 4 次失败后应熔断: locked=%v reason=%s", locked, reason)
 	}

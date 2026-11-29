@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -151,6 +152,90 @@ func upByID(t *testing.T, cfgPath string, id string) map[string]any {
 	return nil
 }
 
+// oldCfgDoc 是设置页编辑器当前仍在读写的老配置形状 (upstreams[] + models[] 带
+// priority / alias)。运行时加载器已改成 v1 (五张表 + groups), 但设置页编辑器与生成器
+// 还没迁移 (设计 §11 第 5 / 6 批), 所以本文件对存盘结果的断言按老形状解析。
+type oldCfgDoc struct {
+	Listen        string     `json:"listen"`
+	LogPath       string     `json:"log_path"`
+	IntervalSec   float64    `json:"interval_sec"`
+	SemWaitSec    float64    `json:"sem_wait_sec"`
+	PerfWindowSec float64    `json:"perf_window_sec"`
+	ProbeEnabled  *bool      `json:"probe_enabled"`
+	Upstreams     []oldUpDoc `json:"upstreams"`
+}
+
+// oldUpDoc 是老形状里的一条上游: 权重在 provider 条目与模型条目上。
+type oldUpDoc struct {
+	ID       string           `json:"id"`
+	Priority int              `json:"priority"`
+	Models   []map[string]any `json:"models"`
+}
+
+// readOldCfg 按老形状解析一份配置文本 (存盘 / 生成器输出)。
+func readOldCfg(t *testing.T, path string) oldCfgDoc {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("读配置: %v", err)
+	}
+	var doc oldCfgDoc
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("配置不是合法 JSON: %v", err)
+	}
+	return doc
+}
+
+// oldAliasOrder 按设置页与生成器同一套排序规则 (模型优先级降序 -> provider 优先级降序 ->
+// 上游顺序 -> 模型 id) 展开一份老形状配置的候选链: 用来核对两边口径是否漂移。
+func oldAliasOrder(doc oldCfgDoc) map[string][]string {
+	type item struct {
+		alias          string
+		up, mid        string
+		modelPrio      int
+		provPrio       int
+		upOrder, midOr int
+	}
+	items := make([]item, 0)
+	for ui, up := range doc.Upstreams {
+		for mi, m := range up.Models {
+			id := modelID(m)
+			if id == "" {
+				continue
+			}
+			alias, _ := m["alias"].(string)
+			if alias == "" {
+				alias = id
+			}
+			items = append(items, item{alias, up.ID, id, prioOf(m), up.Priority, ui, mi})
+		}
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.modelPrio != b.modelPrio {
+			return a.modelPrio > b.modelPrio
+		}
+		if a.provPrio != b.provPrio {
+			return a.provPrio > b.provPrio
+		}
+		if a.upOrder != b.upOrder {
+			return a.upOrder < b.upOrder
+		}
+		if a.midOr != b.midOr {
+			return a.midOr < b.midOr
+		}
+		return a.mid < b.mid
+	})
+	out := map[string][]string{}
+	for _, it := range items {
+		if it.modelPrio < 0 || it.provPrio < 0 {
+			continue // 负优先级 = 停用, 不进候选
+		}
+		out[it.alias] = append(out[it.alias], it.up+"/"+it.mid)
+	}
+	return out
+}
+
 // 候选顺序 = 模型优先级降序 -> provider 优先级降序 -> 上游顺序 -> 模型 id;
 // 本代理自己 (kind=proxy) 与黑名单里的模型都不该出现在列表里。
 func TestPrioCandidateOrder(t *testing.T) {
@@ -284,23 +369,19 @@ func TestPrioOrderMatchesGenerator(t *testing.T) {
 	if err != nil {
 		t.Skipf("生成器跑不起来 (跳过): %v %s", err, stderr.String())
 	}
-	var generated Config
+	var generated oldCfgDoc
 	if err := json.Unmarshal(out, &generated); err != nil {
 		t.Fatalf("生成器输出不是合法配置: %v", err)
 	}
-	generated.rebuildAliases()
+	want := oldAliasOrder(generated)
 	e := newTuiEditor(cfg)
 	if !e.usable() {
 		t.Fatalf("编辑器装载失败: %v", e.err)
 	}
-	for alias, pairs := range generated.Aliases {
-		want := make([]string, 0, len(pairs))
-		for _, p := range pairs {
-			want = append(want, p[0]+"/"+p[1])
-		}
+	for alias, pairs := range want {
 		got := candIDs(e.candsFor(alias))
-		if strings.Join(got, " ") != strings.Join(want, " ") {
-			t.Errorf("别名 %s 的候选顺序与生成器不一致:\n预览 %v\n生成 %v", alias, got, want)
+		if strings.Join(got, " ") != strings.Join(pairs, " ") {
+			t.Errorf("别名 %s 的候选顺序与生成器不一致:\n预览 %v\n生成 %v", alias, got, pairs)
 		}
 	}
 }
@@ -630,11 +711,10 @@ func TestSettingsRegenerateKeepsDisabledProvider(t *testing.T) {
 	if err != nil {
 		t.Fatalf("生成器跑不起来: %v %s", err, stderr.String())
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(out, &got); err != nil {
 		t.Fatalf("生成器输出不是合法配置: %v", err)
 	}
-	got.rebuildAliases()
 	// 停用的 provider 留在 upstreams, 带负优先级 (权重保留, TUI 可调回)。
 	seenGroup := false
 	for _, u := range got.Upstreams {
@@ -648,15 +728,16 @@ func TestSettingsRegenerateKeepsDisabledProvider(t *testing.T) {
 	if !seenGroup {
 		t.Errorf("停用的 provider 应留在 upstreams: %v", got.Upstreams)
 	}
-	// 重建出的候选表里不该有停用 provider 的候选。
-	for _, pairs := range got.Aliases {
+	// 展开出的候选表里不该有停用 provider 的候选。
+	chain := oldAliasOrder(got)
+	for alias, pairs := range chain {
 		for _, p := range pairs {
-			if p[0] == "group" {
-				t.Errorf("停用 provider 不该出现在候选里: %v", pairs)
+			if strings.HasPrefix(p, "group/") {
+				t.Errorf("停用 provider 不该出现在候选里: %s = %v", alias, pairs)
 			}
 		}
 	}
-	if pairs := got.Aliases["g"]; len(pairs) != 1 || pairs[0][0] != "ustc" {
+	if pairs := chain["g"]; len(pairs) != 1 || !strings.HasPrefix(pairs[0], "ustc/") {
 		t.Errorf("别名 g 应只剩 ustc 候选, 得到 %v", pairs)
 	}
 }
@@ -989,13 +1070,12 @@ func TestSettingsGateSave(t *testing.T) {
 	if _, has := top["aliases"]; has {
 		t.Errorf("顶层 aliases 键已废弃, 写回配置不该再出现")
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	gg := got.gate()
-	if gg.SemWaitMs != before+500 {
-		t.Errorf("配置里的 sem_wait = %d, 期望 %d", gg.SemWaitMs, before+500)
+	if ms := secToMs(got.SemWaitSec); ms != before+500 {
+		t.Errorf("配置里的 sem_wait = %d, 期望 %d", ms, before+500)
 	}
 	if strings.Contains(string(raw), "sk-") || strings.Contains(string(raw), "key\": \"") {
 		t.Errorf("写回配置不该出现密钥: %s", raw)
@@ -1050,14 +1130,13 @@ func TestSettingsSaveRegenerateAndReload(t *testing.T) {
 	if bytes.Contains(sb, []byte("priority")) {
 		t.Errorf("store 不该带权重字段")
 	}
-	// 配置已被重生成: 重建出的候选表里不含停用模型 (无顶层 aliases, 从 alias 重建)。
-	reloaded, err := loadConfigOpt(cfg, true)
-	if err != nil {
-		t.Fatalf("重生成的配置应可加载: %v", err)
-	}
-	for _, pairs := range reloaded.Aliases["deepseek-v4.1-flash"] {
-		if pairs[0] == "ustc" && pairs[1] == "deepseek-flash" {
-			t.Fatalf("停用模型不应再出现在重建出的候选里")
+	// 配置已被重生成: 停用的模型不再出现在 upstreams[].models 里。
+	doc := readOldCfg(t, cfg)
+	for _, up := range doc.Upstreams {
+		for _, m := range up.Models {
+			if up.ID == "ustc" && modelID(m) == "deepseek-flash" {
+				t.Fatalf("停用模型不应再出现在重生成的配置里")
+			}
 		}
 	}
 }
@@ -1099,11 +1178,11 @@ func TestSettingsProbeEditAndSave(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("写回非合法 JSON: %v", err)
 	}
-	if got.probeEnabled() {
+	if got.ProbeEnabled == nil || *got.ProbeEnabled {
 		t.Fatal("开关改成关后, 配置 probe_enabled 应为 false")
 	}
 	// 用 = 显式改回开, 再保存。
@@ -1121,11 +1200,11 @@ func TestSettingsProbeEditAndSave(t *testing.T) {
 		t.Fatalf("保存 gate: %v", err)
 	}
 	raw2, _ := os.ReadFile(cfg)
-	var got2 Config
+	got2 := oldCfgDoc{}
 	if err := json.Unmarshal(raw2, &got2); err != nil {
 		t.Fatal(err)
 	}
-	if !got2.probeEnabled() {
+	if got2.ProbeEnabled == nil || !*got2.ProbeEnabled {
 		t.Fatal("= on 保存后配置 probe_enabled 应为 true")
 	}
 }
@@ -1183,12 +1262,12 @@ func TestSettingsGateSaveKeepsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatal(err)
 	}
-	if gg := got.gate(); gg.SemWaitMs != before+500 {
-		t.Errorf("真实配置没更新: sem_wait=%d, 期望 %d", gg.SemWaitMs, before+500)
+	if ms := secToMs(got.SemWaitSec); ms != before+500 {
+		t.Errorf("真实配置没更新: sem_wait=%d, 期望 %d", ms, before+500)
 	}
 }
 
@@ -1340,12 +1419,12 @@ func TestSettingsSaveRegenerateKeepsSymlink(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var got Config
+	got := oldCfgDoc{}
 	if err := json.Unmarshal(raw, &got); err != nil {
 		t.Fatalf("真实配置不是合法 JSON: %v", err)
 	}
-	if gg := got.gate(); gg.SemWaitMs != before+500 {
-		t.Errorf("真实配置的 sem_wait = %d, 期望 %d", gg.SemWaitMs, before+500)
+	if ms := secToMs(got.SemWaitSec); ms != before+500 {
+		t.Errorf("真实配置的 sem_wait = %d, 期望 %d", ms, before+500)
 	}
 	// 生成器重写后权重还在 (模型仍声明为 -1 = 停用)。
 	var top struct {

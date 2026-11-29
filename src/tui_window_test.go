@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -35,12 +36,7 @@ func TestTUIWindowConfig(t *testing.T) {
 
 // loadConfig 给扁平顶层窗口键 (秒) 设缺省 (300s), 也认显式值。
 func TestConfigWindowDefaults(t *testing.T) {
-	dir := t.TempDir()
-	p := filepath.Join(dir, "c.json")
-	if err := os.WriteFile(p, []byte(`{}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c, err := loadConfig(p)
+	c, err := loadConfigOpt(writeV1(t, v1Base), true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -48,16 +44,14 @@ func TestConfigWindowDefaults(t *testing.T) {
 		t.Fatalf("缺省 perf=%v, want 300", c.PerfWindowSec)
 	}
 
-	p2 := filepath.Join(dir, "c2.json")
-	if err := os.WriteFile(p2, []byte(`{"perf_window_sec":300}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	c2, err := loadConfig(p2)
+	body := strings.Replace(v1Base, `"groups": {"g1": ["u1"]}`,
+		`"groups": {"g1": ["u1"]}, "perf_window_sec": 45`, 1)
+	c2, err := loadConfigOpt(writeV1(t, body), true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c2.PerfWindowSec != 300 {
-		t.Fatalf("显式 perf=%v, want 300", c2.PerfWindowSec)
+	if c2.PerfWindowSec != 45 {
+		t.Fatalf("显式 perf=%v, want 45", c2.PerfWindowSec)
 	}
 }
 

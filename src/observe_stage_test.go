@@ -3,6 +3,7 @@
 package main
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -156,26 +157,32 @@ func TestFlowFinishAfterOutcome(t *testing.T) {
 	}
 }
 
-// 低性能锁是状态变化: 无论吞吐还是高延迟分支都要记一条, 倒计时按 mm:ss。
+// 低性能锁是状态变化: 无论吞吐还是高延迟分支都要记一条 (带命中的分支与倒计时),
+// 外加 addLock 统一补的一条锁事件 (只有锁种与时长)。
 func TestLowPerfLockEventText(t *testing.T) {
 	a := newTestApp(t, "http://127.0.0.1:1", GateCfg{}, nil)
-	c := newCand("u1")
+	c := a.cands["u1"]
 	a.addLockLowPerf(c, "real-1", 2, 1, 0, time.Minute, "")
 	a.addLockLowPerf(c, "real-1", 0, 0, 45000, time.Minute, "")
-	evs := stageMsgs(a)
-	if len(evs) != 2 {
-		t.Fatalf("应记 2 条低性能锁事件, 得到 %d: %+v", len(evs), evs)
+	var detailed []viewEvent
+	for _, ev := range stageMsgs(a) {
+		if strings.Contains(ev.Msg, "peak") || strings.Contains(ev.Msg, "ttfb") {
+			detailed = append(detailed, ev)
+		}
+	}
+	if len(detailed) != 2 {
+		t.Fatalf("应记 2 条带分支的低性能锁事件, 得到 %d: %+v", len(detailed), detailed)
 	}
 	want := []string{
 		"lock(lowperf peak 2.0 / avg 1.0 01:00)",
 		"lock(lowperf ttfb 45s 01:00)",
 	}
 	for i, w := range want {
-		if evs[i].Kind != "lock" || evs[i].Msg != w {
-			t.Errorf("第 %d 条应为 lock %q, 得到 %+v", i+1, w, evs[i])
+		if detailed[i].Kind != "lock" || detailed[i].Msg != w {
+			t.Errorf("第 %d 条应为 lock %q, 得到 %+v", i+1, w, detailed[i])
 		}
-		if evs[i].Upstream != "u1" || evs[i].Model != "real-1" {
-			t.Errorf("第 %d 条应挂 u1/real-1, 得到 %+v", i+1, evs[i])
+		if detailed[i].Upstream != "u1" || detailed[i].Model != "real-1" {
+			t.Errorf("第 %d 条应挂 u1/real-1, 得到 %+v", i+1, detailed[i])
 		}
 	}
 }

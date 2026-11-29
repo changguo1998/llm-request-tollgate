@@ -340,16 +340,25 @@ func (a *App) loadGateState() {
 		if !ok || p.N <= 0 {
 			continue
 		}
+		// 失败状态按真实模型名记 (modelGates); 候选刚建出来时还没有任何 gate, 得用配置
+		// 折射出的真实模型名把历史样本挂上去, 否则相对门槛在重启后永远失效。
+		model := ""
+		if up := a.upstreams[u]; up != nil {
+			model = up.ModelName
+		}
 		c.mu.Lock()
-		if len(c.modelGates) == 0 {
+		if model == "" && len(c.modelGates) > 0 {
+			for m := range c.modelGates {
+				model = m
+				break
+			}
+		}
+		if model == "" {
 			c.mu.Unlock()
 			continue
 		}
-		for model := range c.modelGates {
-			mg := c.gate(model)
-			mg.perfN, mg.perfSum = p.N, p.Sum
-			break
-		}
+		mg := c.gate(model)
+		mg.perfN, mg.perfSum = p.N, p.Sum
 		c.mu.Unlock()
 		perf++
 	}

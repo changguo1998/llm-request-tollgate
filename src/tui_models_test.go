@@ -10,23 +10,27 @@ import (
 	"time"
 )
 
-// 观测面里的队列状态按配置归属补到每个引用它的逻辑名组: 组展开后成员逻辑名与
-// 组名各得一行, 都带同样的队列 / 连错状态; 不从配置候选铺开。
+// 观测面里的队列状态按配置归属补到每个引用它的逻辑名组: 一个候选 (U) 被多个组引用时,
+// 每个组各得一行, 都带同样的队列 / 连错状态; 不从别的候选铺开。
 func TestModelRowsQueueForAllOwners(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "tollgate.json")
 	if err := os.WriteFile(cfg, []byte(`{
-	  "upstreams":[{"id":"u1","base_url":"http://x","models":[{"id":"m1","alias":"a"}]}],
-	  "groups":{"ga":["a"]}
+	  "providers":{"p1":{"base_url":"http://x"}},
+	  "api_keys":{"k1":{"env":"TOLLGATE_MODELROWS_KEY"}},
+	  "models":{"m1":{"name":"m1"}},
+	  "upstreams":{"u1":{"provider":"p1","key":"k1","model":"m1"}},
+	  "groups":{"ga":["u1"],"gb":["u1"]}
 	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m := newTUIModel(cfg)
 	m.pulse.Cands = []candView{{
-		ID: "u1", Models: []candModelLock{{Model: "m1", Queue: 2, Fails: 1}},
+		ID:     schedKey("p1", "k1"),
+		Models: []candModelLock{{Upstream: "u1", Model: "m1", Queue: 2, Fails: 1}},
 	}}
 	rows := m.modelRows()
 	if len(rows) != 2 {
-		t.Fatalf("组名与成员逻辑名应各一行, 得到 %d 行: %+v", len(rows), rows)
+		t.Fatalf("两个组名应各一行, 得到 %d 行: %+v", len(rows), rows)
 	}
 	seen := map[string]bool{}
 	for _, r := range rows {
@@ -35,23 +39,28 @@ func TestModelRowsQueueForAllOwners(t *testing.T) {
 		}
 		seen[r.logical] = true
 	}
-	if !seen["a"] || !seen["ga"] {
-		t.Errorf("应同时有成员逻辑名 a 与组名 ga: %v", seen)
+	if !seen["ga"] || !seen["gb"] {
+		t.Errorf("两个组名都该出现: %v", seen)
 	}
 }
 
-// 用过逻辑名的配置候选全部显示: 逻辑名最近用过 (窗口内有非空行) 时, 名下配置的
+// 用过逻辑名的配置候选全部显示: 逻辑名最近用过 (窗口内有非空行) 时, 名下候选链上的
 // 上游/模型 无论有没有进过队列都占一行 (未用行 blank 但 forced); 完全没用过的
 // 逻辑名仍不出现 (标题与行都没有)。
 func TestModelRowsExpandsUsedLogicalCandidates(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "tollgate.json")
 	if err := os.WriteFile(cfg, []byte(`{
-	  "upstreams":[
-	    {"id":"u1","base_url":"http://x","models":[
-	      {"id":"m-used","alias":"a"},{"id":"m-idle","alias":"a"}]},
-	    {"id":"u2","base_url":"http://y","models":[
-	      {"id":"m-twin","alias":"a"},{"id":"m-other","alias":"b"}]}
-	  ]
+	  "providers":{"p1":{"base_url":"http://x"},"p2":{"base_url":"http://y"}},
+	  "api_keys":{"k1":{"env":"TOLLGATE_MODELROWS_KEY"},"k2":{"env":"TOLLGATE_MODELROWS_KEY2"}},
+	  "models":{"m-used":{"name":"m-used"},"m-idle":{"name":"m-idle"},
+	            "m-twin":{"name":"m-twin"},"m-other":{"name":"m-other"}},
+	  "upstreams":{
+	    "u1":{"provider":"p1","key":"k1","model":"m-used"},
+	    "u2":{"provider":"p1","key":"k1","model":"m-idle"},
+	    "u3":{"provider":"p2","key":"k2","model":"m-twin"},
+	    "u4":{"provider":"p2","key":"k2","model":"m-other"}
+	  },
+	  "groups":{"a":["u1","u2","u3"],"b":["u4"]}
 	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -61,14 +70,17 @@ func TestModelRowsExpandsUsedLogicalCandidates(t *testing.T) {
 		"a\x00u1\x00m-used": {Logical: "a", Upstream: "u1", Model: "m-used",
 			Reqs: 1, Last: now},
 	}
-	m.pulse.Cands = []candView{{ID: "u1", Models: []candModelLock{{Model: "m-used"}}}}
+	m.pulse.Cands = []candView{{
+		ID:     schedKey("p1", "k1"),
+		Models: []candModelLock{{Upstream: "u1", Model: "m-used"}},
+	}}
 	rows := m.modelRows()
 	if len(rows) != 3 {
 		t.Fatalf("逻辑名 a 用过应展开全部 3 个候选, 得到 %d 行: %+v", len(rows), rows)
 	}
 	// 组内按配置候选链顺序 (与 settings 页面板同口径): u1/m-used 首选 ->
-	// u1/m-idle -> u2/m-twin; 不用过的 m-used 靠前与它最近用过无关。
-	wantOrder := []string{"u1/m-used", "u1/m-idle", "u2/m-twin"}
+	// u2/m-idle -> u3/m-twin; 不用过的行靠后与它最近用过无关。
+	wantOrder := []string{"u1/m-used", "u2/m-idle", "u3/m-twin"}
 	for i, r := range rows {
 		if got := r.up + "/" + r.model; got != wantOrder[i] {
 			t.Fatalf("组内应按配置优先级排: 第 %d 行 %s != %s", i, got, wantOrder[i])
@@ -78,7 +90,7 @@ func TestModelRowsExpandsUsedLogicalCandidates(t *testing.T) {
 	for _, r := range rows {
 		seen[r.up+"/"+r.model] = r
 	}
-	for _, upMod := range []string{"u1/m-used", "u1/m-idle", "u2/m-twin"} {
+	for _, upMod := range []string{"u1/m-used", "u2/m-idle", "u3/m-twin"} {
 		r, ok := seen[upMod]
 		if !ok {
 			t.Errorf("缺少用过逻辑名 a 的候选行 %s: %v", upMod, seen)
@@ -89,14 +101,14 @@ func TestModelRowsExpandsUsedLogicalCandidates(t *testing.T) {
 		}
 	}
 	// 没进过队列的两个候选: blank 但 forced。
-	for _, upMod := range []string{"u1/m-idle", "u2/m-twin"} {
+	for _, upMod := range []string{"u2/m-idle", "u3/m-twin"} {
 		r := seen[upMod]
 		if !r.forced || !r.blank() {
 			t.Errorf("%s 应是 forced 空行: %+v", upMod, r)
 		}
 	}
 	// 逻辑名 b 没用过: 它的候选不该出现。
-	if _, ok := seen["u2/m-other"]; ok {
+	if _, ok := seen["u4/m-other"]; ok {
 		t.Errorf("没用过的逻辑名 b 的候选不该出现: %v", seen)
 	}
 }
@@ -110,7 +122,7 @@ func TestModelTableUnusedRowPlaceholders(t *testing.T) {
 	var unused, used string
 	for _, ln := range lines {
 		switch {
-		case strings.Contains(ln, "u2/real-2b"):
+		case strings.Contains(ln, "u2b/real-2b"):
 			unused = ln // m2 的未用候选 (forced, 没有请求)
 		case strings.Contains(ln, "u1/real-1"):
 			used = ln // m1 的用过行
@@ -272,16 +284,17 @@ func TestModelsLastCellHighlight(t *testing.T) {
 	}
 }
 
-// 第 1 页上游表: 记账组列数取各行最大值, 组数少的行补空; 队列后面跟下一个发车时刻。
+// 第 1 页上游表: 锁列取各行锁着的锁种并集, 同一锁种在所有行占同一列, 没锁的格留空;
+// 队列后面跟下一个发车时刻; 试探中的行不再标 (+1) (并发列只显示当前上限)。
 func TestDrawModelsUpstreamTable(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.cols = 200
 	m.pulse.Cands = []candView{
 		{ID: "u1", InFlight: 2, SoftCap: 3, Queue: 3, NextMs: 12000,
-			Groups: []candGroup{{Name: defaultGroup}, {Name: "g1"}, {Name: "g2"}},
+			Groups: []candGroup{{Name: lockQuota, LockMs: 60000}, {Name: lockRate, LockMs: 30000}},
 			Models: []candModelLock{{Model: "m1"}}},
 		{ID: "u2", InFlight: 1, SoftCap: 2, Probing: true,
-			Groups: []candGroup{{Name: defaultGroup}}},
+			Groups: []candGroup{{Name: lockLowPerf, LockMs: 120000}}},
 	}
 	m.routes = map[string]*routeRow{
 		"a\x00u1\x00m1": {Logical: "a", Upstream: "u1", Model: "m1", Reqs: 1, Last: time.Now()},
@@ -289,58 +302,48 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	c := &tuiCanvas{cols: m.cols}
 	m.drawModelsBody(c)
 	out := stripANSI(c.b.String())
-	for _, want := range []string{"u1", "u2", "3/12s", "g1", "g2", "记账"} {
+	for _, want := range []string{"u1", "u2", "3/12s", "01:00", "30s", "02:00",
+		"供应商", "并发", "排队", "错误", lockQuota, lockRate, lockLowPerf} {
 		if !strings.Contains(out, want) {
 			t.Errorf("上游表缺少 %q:\n%s", want, out)
 		}
 	}
-	if !strings.Contains(c.b.String(), tuiYell+"(+1)"+tuiReset) {
-		t.Errorf("试探中的上游应标 (+1)")
+	if strings.Contains(out, "(+1)") {
+		t.Error("并发列只显示当前上限, 不该再标试探中的 (+1)")
 	}
-	// 行按候选顺序 (sortedCands 已排好), u1 在前; u1 的单元格数 (5+2) 多于 u2 (5+0)。
-	lines := strings.Split(out, "\r\n")
-	var u1, u2 string
-	for _, ln := range lines {
-		trimmed := strings.TrimSpace(ln)
-		// 上游表的行以 " id " 开头 (id 列补到标题宽), 模型表行是 "*id/model" 或 " id/model"。
-		if strings.HasPrefix(trimmed, "u1 ") {
-			u1 = ln
-		}
-		if strings.HasPrefix(trimmed, "u2 ") {
-			u2 = ln
-		}
+	// 列并集按锁种固定顺序: quota / rate / lowperf; 每行都补齐到 4+3 格。
+	kinds := upstreamLockKinds(m.pulse.Cands)
+	if want := []string{lockQuota, lockRate, lockLowPerf}; len(kinds) != 3 ||
+		kinds[0] != want[0] || kinds[1] != want[1] || kinds[2] != want[2] {
+		t.Fatalf("锁列应为 %v, 得到 %v", want, kinds)
 	}
-	if u1 == "" || u2 == "" {
-		t.Fatalf("两行都应画出来: %q / %q", u1, u2)
+	row2 := m.upstreamRow(m.pulse.Cands[1], kinds)
+	if len(row2) != 4+len(kinds) {
+		t.Fatalf("u2 应有 %d 格, 得到 %d 格: %q", 4+len(kinds), len(row2), row2)
 	}
-	// 记账组列: 组多的一行列出 g1 / g2, 组少的一行不该多出这两列。
-	if !strings.Contains(u1, "g1") || !strings.Contains(u1, "g2") {
-		t.Errorf("u1 应列出两个命名组: %q", u1)
+	if row2[4] != "" || row2[5] != "" {
+		t.Errorf("u2 没有 quota / rate 锁, 这两格应为空: %q", row2)
 	}
-	if strings.Contains(u2, "g1") || strings.Contains(u2, "g2") {
-		t.Errorf("u2 只有一个默认组, 不该出现命名组: %q", u2)
-	}
-	if !strings.Contains(u2, "(+1)") {
-		t.Errorf("u2 试探中应标 (+1): %q", u2)
+	if want := tuiYell + "02:00" + tuiReset; row2[6] != want {
+		t.Errorf("u2 的 lowperf 格应为 %q, 得到 %q", want, row2[6])
 	}
 }
 
-// 记账组格: 未锁绿组名, 锁上组名与倒计时同色且名字不被倒计时替换;
-// 默认组平时写 -, 锁上时只写倒计时。
-func TestGroupCellNamesAndLocks(t *testing.T) {
+// 锁格: 锁着写剩余时间 (低性能锁黄字, 其余锁种红字), 没锁留空。
+func TestLockCellKinds(t *testing.T) {
 	cases := []struct {
 		name string
-		g    candGroup
-		def  bool
+		kind string
+		ms   int64
 		want string
 	}{
-		{"未锁命名组", candGroup{Name: "g1"}, false, tuiGreen + "g1" + tuiReset},
-		{"锁上命名组", candGroup{Name: "g1", LockMs: 300000}, false, tuiRedBright + "g1 05:00" + tuiReset},
-		{"未锁默认组", candGroup{Name: defaultGroup}, true, "-"},
-		{"锁上默认组", candGroup{Name: defaultGroup, LockMs: 600000}, true, tuiRedBright + "10:00" + tuiReset},
+		{"没锁", lockQuota, 0, ""},
+		{"额度锁", lockQuota, 300000, tuiRedBright + "05:00" + tuiReset},
+		{"并发锁", lockConcurrency, 60000, tuiRedBright + "01:00" + tuiReset},
+		{"低性能锁", lockLowPerf, 600000, tuiYell + "10:00" + tuiReset},
 	}
 	for _, c := range cases {
-		if got := groupCell(c.g, c.def); got != c.want {
+		if got := lockCell(c.kind, c.ms); got != c.want {
 			t.Errorf("%s: 期望 %q, 得到 %q", c.name, c.want, got)
 		}
 	}

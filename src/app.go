@@ -136,14 +136,16 @@ func (a *App) rebuildScheds(c *Config) {
 	for _, u := range sortedKeysOf(a.upstreams) {
 		up := a.upstreams[u]
 		sk := schedKey(up.Provider, up.Key)
-		s := a.scheds[sk]
+		s := scheds[sk]
 		if s == nil {
-			s = newSched(up.Provider, up.Key, up.IntervalMs, c.declaredCap(up.Key))
-			s.app = a
-		} else {
-			s.intervalMs = up.IntervalMs
+			// 先看同一轮里已建好的单元 (同 key 的后续候选必须共用), 再看热加载前的旧单元。
+			if s = a.scheds[sk]; s == nil {
+				s = newSched(up.Provider, up.Key, up.IntervalMs, c.declaredCap(up.Key))
+				s.app = a
+			}
+			scheds[sk] = s
 		}
-		scheds[sk] = s
+		s.intervalMs = up.IntervalMs
 		cd := a.cands[u]
 		if cd == nil {
 			cd = newCand(s, u)

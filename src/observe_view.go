@@ -50,26 +50,34 @@ func (a *App) candViews() []candView {
 	for _, c := range a.cands {
 		bySched[c.sched] = append(bySched[c.sched], c)
 	}
-	ups := a.upstreams
+	ups, cfg := a.upstreams, a.cfg
 	a.mu.RUnlock()
 	now := time.Now()
 	out := make([]candView, 0, len(scheds))
 	for _, s := range scheds {
-		out = append(out, s.view(bySched[s], ups, now))
+		out = append(out, s.view(bySched[s], ups, cfg, now))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
 }
 
 // view 读一个调度单元的瞬时状态: 队列与并发上限来自调度单元, 锁与退避按候选汇总。
-// 每一项是 (provider, key) 一行, 明细挂在该行下面的候选上。
-func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, now time.Time) candView {
+// 每一项是 (provider, key) 一行, 明细挂在该行下面的候选上。身份由配置折射: 表键
+// (provider / key) 供控制接口与日志沿用, 显示名供界面 (§6)。
+func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, now time.Time) candView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v := candView{
-		ID: schedKey(s.provider, s.key), Queue: len(s.flow), ModelQueue: 0,
+		ID: schedKey(s.provider, s.key), Provider: s.provider, Key: s.key,
+		Queue: len(s.flow), ModelQueue: 0,
 		InFlight: s.inFlight, SoftCap: s.softCap, Probing: s.probing,
 	}
+	// 显示名: 有 name 用 name, 否则回落表键; 配置缺失时 (理论上不会) 也回落表键。
+	v.ProviderDisp, v.KeyDisp = s.provider, s.key
+	if cfg != nil {
+		v.ProviderDisp, v.KeyDisp = cfg.providerName(s.provider), cfg.keyName(s.key)
+	}
+	v.Display = v.ProviderDisp + "(" + v.KeyDisp + ")"
 	if left := s.nextSend.Sub(now); left > 0 {
 		v.NextMs = msCeil(left)
 	}

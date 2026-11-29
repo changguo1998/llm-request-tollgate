@@ -482,7 +482,7 @@ func TestFlowTablesAndEventsScroll(t *testing.T) {
 	}
 	// 第 1 页页面上方是上游表与 模型/路由聚合表: 不画表标题, 列名行保留。
 	out = m.draw()
-	for _, head := range []string{"记账", "错误"} {
+	for _, head := range []string{"供应商", "错误"} {
 		if !strings.Contains(stripANSI(out), head) {
 			t.Errorf("active 页缺少并入表的列名 %q", head)
 		}
@@ -640,7 +640,7 @@ func TestFlowTableOrderAndScroll(t *testing.T) {
 	}
 }
 
-// 第 1 页页面上方从模型视角画: 每个真实模型的队列 / 退避 / 熔断锁, 以及上游按记账组
+// 第 1 页页面上方从模型视角画: 每个真实模型的队列 / 退避 / 熔断锁, 以及上游按锁种
 // 铺开的锁列; 两张表不画标题, 列名行保留, 表与表之间空一行。
 func TestFlowModelTables(t *testing.T) {
 	openTestPTY(t, 60, 160)
@@ -648,11 +648,11 @@ func TestFlowModelTables(t *testing.T) {
 	m.tab = tabActive
 	m.pulse.Cands = []candView{{
 		ID: "ustc", InFlight: 2, SoftCap: 3, Queue: 4, NextMs: 12000, LockMs: 60000, LockWhy: "quota",
-		Groups: []candGroup{{Name: "g1", LockMs: 60000}, {Name: "g2"}},
+		Groups: []candGroup{{Name: lockQuota, LockMs: 60000}, {Name: lockRate, LockMs: 30000}},
 		Models: []candModelLock{
-			{Model: "deepseek-flash", Queue: 2},
-			{Model: "glm-5.3", PausedMs: 20000, Fails: 3},
-			{Model: "kimi-k3", LeftMs: 300000, Why: "breaker"},
+			{Upstream: "ustc", Model: "deepseek-flash", Queue: 2},
+			{Upstream: "ustc", Model: "glm-5.3", PausedMs: 20000, Fails: 3},
+			{Upstream: "ustc", Model: "kimi-k3", LeftMs: 300000, Why: "breaker"},
 		},
 	}}
 	// 加一条用过行: 没用的候选行统计格留空, 但整表只要有一行带数据, Token / 首字节 /
@@ -663,15 +663,11 @@ func TestFlowModelTables(t *testing.T) {
 		Reqs: 1, Total: 100, Last: now,
 	}
 	out := stripANSI(m.draw())
-	for _, s := range []string{"记账", "g2", "4/12s", "01:00", "上游", "Token",
+	for _, s := range []string{"quota", "rate", "4/12s", "01:00", "30s", "上游", "Token",
 		"ustc/deepseek-flash", "ustc/glm-5.3", "ustc/kimi-k3"} {
 		if !strings.Contains(out, s) {
 			t.Errorf("active 页缺少 %q", s)
 		}
-	}
-	// 锁中的组: 组名保留, 倒计时接在名字后面 (不再替换掉名字)。
-	if !strings.Contains(out, "g1 01:00") {
-		t.Error("锁中的记账组应写出组名与倒计时")
 	}
 	// 上游表与下面的模型表之间空一行 (两张表都不画标题)。
 	lines := strings.Split(out, "\r\n")
@@ -713,7 +709,7 @@ func TestModelsGroupedByLogical(t *testing.T) {
 	m := newTUIModel("cfg")
 	now := time.Now()
 	m.pulse.Cands = []candView{{
-		ID: "ustc", Models: []candModelLock{{Model: "m1", Queue: 4, Fails: 1}},
+		ID: "ustc", Models: []candModelLock{{Upstream: "ustc", Model: "m1", Queue: 4, Fails: 1}},
 	}}
 	m.routes = map[string]*routeRow{
 		"alias-a\x00ustc\x00m1": {
@@ -828,9 +824,9 @@ func TestModelsSkipsBlankRows(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.pulse.Cands = []candView{{
 		ID: "ustc", Models: []candModelLock{
-			{Model: "idle"},              // 全 0: 不显示
-			{Model: "queued", Queue: 1},  // 只有队列状态: 显示
-			{Model: "starred", Fails: 1}, // 只有残留连错: 不显示
+			{Upstream: "ustc", Model: "idle"},              // 全 0: 不显示
+			{Upstream: "ustc", Model: "queued", Queue: 1},  // 只有队列状态: 显示
+			{Upstream: "ustc", Model: "starred", Fails: 1}, // 只有残留连错: 不显示
 		},
 	}}
 	m.tab = tabActive
@@ -850,21 +846,26 @@ func TestModelsSkipsBlankRows(t *testing.T) {
 	}
 }
 
-// 观测面有实时状态但窗口内没有日志的候选: 按配置 aliases 归回引用它的逻辑名组
+// 观测面有实时状态但窗口内没有日志的候选: 按配置候选链归回引用它的逻辑名组
 // (同组不分空行), 不在末尾多出空逻辑名组; 配置里也没有的才垫底。
 func TestModelsConfigOwnedRowGroups(t *testing.T) {
 	cands := []candView{
-		{ID: "ustc", Models: []candModelLock{
-			{Model: "m1", Queue: 2},     // 日志里 ds41f 用过: 走日志分组
-			{Model: "orphan", Queue: 1}, // 配置里没有任何逻辑名引用: 落空逻辑名组
+		{ID: schedKey("p1", "k1"), Models: []candModelLock{
+			{Upstream: "ustc", Model: "m1", Queue: 2},         // 日志里 ds41f 用过: 走日志分组
+			{Upstream: "u-orphan", Model: "orphan", Queue: 1}, // 配置里没有任何逻辑名引用: 落空逻辑名组
 		}},
-		{ID: "arkcp", Models: []candModelLock{{Model: "econ", Queue: 3}}}, // 配置里属于 ds41f, 窗口内无日志
+		// 配置里属于 ds41f, 窗口内无日志。
+		{ID: schedKey("p2", "k2"), Models: []candModelLock{{Upstream: "arkcp", Model: "econ", Queue: 3}}},
 	}
 	cfg := filepath.Join(t.TempDir(), "tollgate.json")
-	if err := os.WriteFile(cfg, []byte(`{"upstreams":[
-	  {"id":"ustc","base_url":"http://x","models":[{"id":"m1","alias":"ds41f"}]},
-	  {"id":"arkcp","base_url":"http://x","models":[{"id":"econ","alias":"ds41f"}]}
-	]}`), 0o600); err != nil {
+	if err := os.WriteFile(cfg, []byte(`{
+	  "providers":{"p1":{"base_url":"http://x"},"p2":{"base_url":"http://x"}},
+	  "api_keys":{"k1":{"env":"TOLLGATE_LAYOUT_KEY"},"k2":{"env":"TOLLGATE_LAYOUT_KEY2"}},
+	  "models":{"m1":{"name":"m1"},"econ":{"name":"econ"}},
+	  "upstreams":{"ustc":{"provider":"p1","key":"k1","model":"m1"},
+	               "arkcp":{"provider":"p2","key":"k2","model":"econ"}},
+	  "groups":{"ds41f":["ustc","arkcp"]}
+	}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	m := newTUIModel(cfg)
@@ -935,7 +936,7 @@ func TestColorStandard(t *testing.T) {
 	m.tab = tabActive
 	m.pulse.Cands = []candView{{
 		ID: "ustc", LockMs: 600000, Probing: true,
-		Groups: []candGroup{{Name: "g1", LockMs: 600000}, {Name: "g2"}},
+		Groups: []candGroup{{Name: lockQuota, LockMs: 600000}, {Name: lockLowPerf, LockMs: 120000}},
 		Models: []candModelLock{
 			{Model: "m1", PausedMs: 8000, LeftMs: 300000, Fails: 2}, // 熔断锁 (没写 why = 红)
 			{Model: "m2", LeftMs: 300000, Why: lowPerfReason},       // 低性能锁 (黄)
@@ -948,16 +949,19 @@ func TestColorStandard(t *testing.T) {
 	}
 	raw := m.draw()
 	for _, want := range []string{
-		tuiRedBright + "g1 10:00" + tuiReset, // 额度锁的记账组: 组名 + 倒计时同色
-		tuiGreen + "g2" + tuiReset,           // 没锁的记账组: 绿色组名
-		tuiYell + "8s" + tuiReset,            // 退避
-		tuiRed + "05:00" + tuiReset,          // 熔断锁 (红)
-		tuiYell + "05:00" + tuiReset,         // 低性能锁 (黄)
-		tuiYell + "(+1)" + tuiReset,          // 超发试探
+		tuiRedBright + "10:00" + tuiReset, // 额度锁 (红)
+		tuiYell + "02:00" + tuiReset,      // 低性能锁 (黄)
+		tuiYell + "8s" + tuiReset,         // 退避
+		tuiRed + "05:00" + tuiReset,       // 熔断锁 (红)
+		tuiYell + "05:00" + tuiReset,      // 低性能锁 (黄)
 	} {
 		if !strings.Contains(raw, want) {
 			t.Errorf("缺少按标准上色的单元格 %q", want)
 		}
+	}
+	// 并发列只显示当前上限, 试探中的 (+1) 已去掉。
+	if strings.Contains(raw, "(+1)") {
+		t.Error("并发列不该再标试探中的 (+1)")
 	}
 }
 
@@ -985,7 +989,8 @@ func TestModelTableHangingIndent(t *testing.T) {
 			if !strings.HasPrefix(ln, modelIndent) {
 				t.Errorf("列名行应在 %d 格缩进: %q", len(modelIndent), ln)
 			}
-		case strings.Contains(txt, "u1/real-1"), strings.Contains(txt, "u2/real-2"):
+		case strings.Contains(txt, "u1/real-1"), strings.Contains(txt, "u2/real-2"),
+			strings.Contains(txt, "u2b/real-2b"):
 			rows++
 			// 数据行 = tuiIndent + 标记位 (2 格): 无星号 4 空格 (= modelIndent),
 			// 有星号 3 空格 + *, 上游名与列名行文字同列。

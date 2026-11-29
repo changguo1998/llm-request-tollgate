@@ -144,6 +144,11 @@ func (m *tuiModel) hint() string {
 	case tabActive:
 		// 80 列终端里也要保住末尾的 q 退出, 所以用 2 空格分隔; 窗口信息放尾巴。
 		base = "  hjkl 光标  Esc 清光标  u 解锁  Enter 置偏好  c 清除  r 重读  Tab 切页  q 退出"
+		// R 只在上游表行生效 (§6 按键表第 3 行): 光标不在上游行时既不显示提示, 按键也无动作。
+		if m.onUpstreamRow() {
+			base = "  hjkl 光标  Esc 清光标  u 解锁  R 重置并发  Enter 置偏好  c 清除" +
+				"  r 重读  Tab 切页  q 退出"
+		}
 		base += "   ("
 		if m.pageTotal > 0 {
 			win := m.pageWin
