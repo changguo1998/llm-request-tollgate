@@ -158,16 +158,45 @@ func TestColorEventBody(t *testing.T) {
 	_ = ustc
 }
 
-// eventWho: 标识列的请求逻辑名带专属色; 配置里没有的名字不上色。
+// eventWho: 标识列的请求逻辑名带专属色; 配置里没有的名字不上色。没有排序表时编号不着色。
 func TestEventWhoLogicalColor(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.logicalColors = map[string]string{"gpt-5": "\x1b[36m"}
 	want := "12/" + "\x1b[36m" + "gpt-5" + tuiReset
-	if got := m.eventWho(routeEvent{Req: 12, Logical: "gpt-5"}); got != want {
+	if got := m.eventWho(routeEvent{Req: 12, Logical: "gpt-5"}, nil); got != want {
 		t.Errorf("标识应为 %q, 得到 %q", want, got)
 	}
-	if got := m.eventWho(routeEvent{Req: 12, Logical: "gone"}); got != "12/gone" {
+	if got := m.eventWho(routeEvent{Req: 12, Logical: "gone"}, nil); got != "12/gone" {
 		t.Errorf("配置里没有的逻辑名应原样输出, 得到 %q", got)
+	}
+}
+
+// 请求编号后两位按编号排序后的下标上色: 相邻编号拿到不同颜色, 分钟基数那段保持前景色;
+// 同一屏里编号乱序也按数值排序取下标。
+func TestEventWhoReqColor(t *testing.T) {
+	m := newTUIModel("cfg")
+	rows := []routeEvent{{Req: 300}, {Req: 102}, {Req: 101}, {}, {Req: 102}}
+	ranks := reqRanks(rows)
+	for req, want := range map[uint64]int{101: 0, 102: 1, 300: 2} {
+		if got := ranks[req]; got != want {
+			t.Errorf("编号 %d 的下标应为 %d, 得到 %d (表 %v)", req, want, got, ranks)
+		}
+	}
+	if _, ok := ranks[0]; ok {
+		t.Errorf("req=0 不该进排序表: %v", ranks)
+	}
+	got := m.eventWho(routeEvent{Req: 102}, ranks)
+	want := "1" + numberColor(1) + "02" + tuiReset
+	if got != want {
+		t.Errorf("编号 102 的标识应为 %q, 得到 %q", want, got)
+	}
+	if c1, c2 := numberColor(0), numberColor(1); c1 == c2 {
+		t.Errorf("相邻下标应拿到不同颜色, 都是 %q", c1)
+	}
+	// 两位数的编号整串上色; 颜色表里既有红黄绿 (语义色在这里不表意, 只用来看编号)。
+	short := m.eventWho(routeEvent{Req: 7}, map[uint64]int{7: 3})
+	if want := numberColor(3) + "7" + tuiReset; short != want {
+		t.Errorf("两位数编号应整串上色 %q, 得到 %q", want, short)
 	}
 }
 
@@ -210,9 +239,10 @@ func TestDrawEventsColors(t *testing.T) {
 	c := &tuiCanvas{cols: 120}
 	m.drawEvents(c, 20)
 	out := c.b.String()
-	who := "12/" + "\x1b[36m" + "gpt-5" + tuiReset
+	// 编号 12 是这一屏最小的编号 (下标 0): 整串两位数都算「后两位」, 按色表上色。
+	who := numberColor(0) + "12" + tuiReset + "/" + "\x1b[36m" + "gpt-5" + tuiReset
 	if !strings.Contains(out, who) {
-		t.Errorf("标识列的逻辑名没带专属色 %q", who)
+		t.Errorf("标识列的编号与逻辑名没带专属色 %q", who)
 	}
 	body := "sem(" + "\x1b[36m" + "ustc" + tuiReset + ")"
 	if !strings.Contains(out, body) {

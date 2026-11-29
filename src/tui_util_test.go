@@ -132,7 +132,7 @@ func TestEventWho(t *testing.T) {
 		{routeEvent{}, "-"},
 	}
 	for _, c := range cases {
-		if got := m.eventWho(c.e); got != c.want {
+		if got := m.eventWho(c.e, nil); got != c.want {
 			t.Errorf("%+v 的标识应为 %q, 得到 %q", c.e, c.want, got)
 		}
 	}

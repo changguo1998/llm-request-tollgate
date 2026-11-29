@@ -57,8 +57,9 @@ func (m *tuiModel) settingsParamsCol(e *tuiEditor, body int) []string {
 }
 
 // settingsUnitLines 画只读的调度单元区: 每个 (provider, key) 一行, 带展示名与声明值
-// rpm_limit / concurrency (没写写 -)。三列各自对齐 (名称左对齐, 两个数值右对齐), 不写
-// 列标题, 顺序固定是 rpm 在前、并发在后。行数不超过内容区剩下的高度 (标题也占一行)。
+// rpm_limit / concurrency (没写写 -)。展示名与各页同一套颜色 (供应商 / api_key 各取各的
+// 专属色); 三列各自对齐 (名称左对齐, 两个数值右对齐), 不写列标题, 顺序固定是 rpm 在前、
+// 并发在后。行数不超过内容区剩下的高度 (标题也占一行)。
 func (m *tuiModel) settingsUnitLines(e *tuiEditor, col1 []string, body int) []string {
 	if body-len(col1) < 2 {
 		return col1
@@ -69,7 +70,7 @@ func (m *tuiModel) settingsUnitLines(e *tuiEditor, col1 []string, body int) []st
 		if len(col1) >= body {
 			break
 		}
-		col1 = append(col1, settingsUnitLine(u, w))
+		col1 = append(col1, m.settingsUnitLine(u, w))
 	}
 	return col1
 }
@@ -91,10 +92,11 @@ func unitColWidths(units []tuiUnit) unitCols {
 	return w
 }
 
-// settingsUnitLine 是一个调度单元的显示行: 展示名 (左对齐) + 声明 rpm + 声明并发
-// (两个数值右对齐, 同一列的最后一位对齐)。
-func settingsUnitLine(u tuiUnit, w unitCols) string {
-	return tuiIndent + u.disp + strings.Repeat(" ", w.name-tuiWidth(u.disp)) +
+// settingsUnitLine 是一个调度单元的显示行: 展示名 (左对齐, 供应商段与 api_key 段各上各的
+// 专属色) + 声明 rpm + 声明并发 (两个数值右对齐, 同一列的最后一位对齐)。
+func (m *tuiModel) settingsUnitLine(u tuiUnit, w unitCols) string {
+	return tuiIndent + m.colorSchedLabel(u.disp) +
+		strings.Repeat(" ", w.name-tuiWidth(u.disp)) +
 		tuiPadLeft(u.rpm, w.rpm+unitGap) + tuiPadLeft(u.conc, w.conc+unitGap)
 }
 

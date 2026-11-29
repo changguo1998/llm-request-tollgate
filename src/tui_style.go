@@ -45,11 +45,7 @@ var tuiGray = tuiGrayByTheme[0]
 // setTuiTheme 切主题: 记住状态, 并按表换上说明文字色。
 func setTuiTheme(light bool) {
 	tuiLightTheme = light
-	idx := 0
-	if light {
-		idx = 1
-	}
-	tuiGray = tuiGrayByTheme[idx]
+	tuiGray = tuiGrayByTheme[themeIdx()]
 }
 
 // themeCN 是当前主题的中文名 (settings 页主题行显示用)。
@@ -87,6 +83,35 @@ var logicalPalette = []string{
 	"\x1b[91m", "\x1b[92m", "\x1b[93m",
 }
 
+// numberPaletteByTheme 是第 2 页标识列里请求编号后两位的颜色表 (下标 0 = 深色主题,
+// 1 = 浅色主题): 把当前屏上的请求编号从小到大排序, 该编号的下标 mod 表长查表 —— 相邻编号
+// 拿到不同颜色, 事件流里一眼认得出是相邻的几笔。用除背景色以外的全部前景色: 深色主题背景
+// 是黑, 去掉黑 (30); 浅色主题背景是白, 去掉白 (37); 默认前景 (39) 等于没上色, 也不进表。
+var numberPaletteByTheme = [2][]string{
+	{
+		"\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[35m", "\x1b[36m", "\x1b[37m",
+		"\x1b[90m", "\x1b[91m", "\x1b[92m", "\x1b[93m", "\x1b[94m", "\x1b[95m", "\x1b[96m", "\x1b[97m",
+	},
+	{
+		"\x1b[30m", "\x1b[31m", "\x1b[32m", "\x1b[33m", "\x1b[34m", "\x1b[35m", "\x1b[36m",
+		"\x1b[90m", "\x1b[91m", "\x1b[92m", "\x1b[93m", "\x1b[94m", "\x1b[95m", "\x1b[96m",
+	},
+}
+
+// themeIdx 是当前主题在按主题查的颜色表里的下标 (0 = 深色, 1 = 浅色)。
+func themeIdx() int {
+	if tuiLightTheme {
+		return 1
+	}
+	return 0
+}
+
+// numberColor 按下标取请求编号后两位的颜色 (mod 表长, 越界下标也能取到)。
+func numberColor(idx int) string {
+	pal := numberPaletteByTheme[themeIdx()]
+	return pal[idx%len(pal)]
+}
+
 // 颜色标准 (全 TUI 一套, 新增画面前先对照这张表):
 //
 //	绿   = 健康 (live / 事件正文的 ok(200) / 错误数 0)
@@ -100,6 +125,8 @@ var logicalPalette = []string{
 //	前景色 = 事件正文的其余文字
 //	专属色 = 逻辑名、供应商名与 api_key 名 (逻辑名: events 标识列 / 请求表 / 模型表分组标题;
 //	          供应商与 api_key: 各页的 上游/模型 单元格与事件正文, 两者各有一套色队列)
+//	编号色 = 第 2 页标识列里请求编号的后两位 (除背景色以外的全部前景色, 见
+//	          numberPaletteByTheme; 只用来分辨相邻编号, 不表意)
 //	反显 = 当前选中行 / 设置页原位输入的输入缓冲 (当光标)。
 func colorDur(ms int64, color string) string {
 	if ms <= 0 {

@@ -34,11 +34,12 @@ func (c *tuiCanvas) splitLines() []string {
 // 专属色 (见 logicalName / colorEventBody)。
 func (m *tuiModel) drawEvents(c *tuiCanvas, body int) {
 	rows := m.mergedEventRows()
+	ranks := reqRanks(rows)
 	out := make([][]string, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, []string{
 			r.Ts.Format("15:04:05"),
-			m.eventWho(r),
+			m.eventWho(r, ranks),
 			r.Msg,
 		})
 	}
@@ -261,20 +262,57 @@ func stageInfo(tok string) int {
 
 // eventWho 是标识格: 请求写 编号/逻辑名, 模型写 供应商/模型, 供应商写 供应商;
 // 锁 / 探测 / 启动这类不挂请求的事件没有编号, 也不再显示逻辑名。
-// 逻辑名与供应商名各自带专属色 (供应商部分由 schedLabel 负责)。
-func (m *tuiModel) eventWho(e routeEvent) string {
+// 逻辑名与供应商名各自带专属色 (供应商部分由 schedLabel 负责); 请求编号的后两位按 ranks
+// 里的排序下标上色 (见 reqLabel)。
+func (m *tuiModel) eventWho(e routeEvent, ranks map[uint64]int) string {
 	switch {
 	case e.Req > 0:
+		who := reqLabel(e.Req, ranks)
 		if e.Logical != "" {
-			return strconv.FormatUint(e.Req, 10) + "/" + m.logicalName(e.Logical)
+			return who + "/" + m.logicalName(e.Logical)
 		}
-		return strconv.FormatUint(e.Req, 10)
+		return who
 	case e.Logical != "":
 		return "-/" + m.logicalName(e.Logical) // 日志回放的事件: 没有请求编号
 	case e.Upstream != "" || e.Model != "":
 		return m.candLabel(e.Upstream, e.Model)
 	}
 	return "-"
+}
+
+// reqRanks 把当前屏上的请求编号从小到大排序, 给出「编号 -> 下标」查表 (后两位的颜色按这个
+// 下标取): req=0 (不挂请求的锁 / 探测 / 启动事件) 不进表, 重复编号只占一个下标。
+func reqRanks(rows []routeEvent) map[uint64]int {
+	seen := make(map[uint64]bool, len(rows))
+	nums := make([]uint64, 0, len(rows))
+	for _, r := range rows {
+		if r.Req == 0 || seen[r.Req] {
+			continue
+		}
+		seen[r.Req] = true
+		nums = append(nums, r.Req)
+	}
+	sort.Slice(nums, func(i, j int) bool { return nums[i] < nums[j] })
+	ranks := make(map[uint64]int, len(nums))
+	for i, n := range nums {
+		ranks[n] = i
+	}
+	return ranks
+}
+
+// reqLabel 是标识列里的请求编号: 分钟基数那一段用前景色, 后两位 (该分钟内的序号) 按排序
+// 下标查色表上色; 排序表里查不到 (单测或没给排序表的老路径) 时整串原样输出。
+func reqLabel(req uint64, ranks map[uint64]int) string {
+	s := strconv.FormatUint(req, 10)
+	idx, ok := ranks[req]
+	if !ok {
+		return s
+	}
+	col := numberColor(idx)
+	if len(s) <= 2 {
+		return col + s + tuiReset
+	}
+	return s[:len(s)-2] + col + s[len(s)-2:] + tuiReset
 }
 
 // candLabel 是候选在标识列里的写法 (锁 / 探测这类不挂请求的事件): 配置里有这条候选时

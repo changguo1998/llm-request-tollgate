@@ -88,20 +88,55 @@ func TestDrawSettingsUnitColumns(t *testing.T) {
 // 各上各的专属色。
 func TestDrawSettingsGroupColors(t *testing.T) {
 	cfg := writeFixture(t, fixtureConfigJSON)
+	m := settingsColorModel(t, cfg)
+	c := &tuiCanvas{cols: m.cols}
+	m.drawSettings(c, 40)
+	raw := c.b.String()
+	if name, col := "g2", m.logicalColors["g2"]; col == "" || !strings.Contains(raw, col+name+tuiReset) {
+		t.Errorf("组名 %q 应带逻辑名专属色 %q", name, col)
+	}
+	prov, key := m.upColors["p1"], m.keyColors["k1"]
+	if prov == "" || key == "" || !strings.Contains(raw, prov+"p1"+tuiReset+"("+key+"k1"+tuiReset+")") {
+		t.Errorf("成员行的 供应商(key) 段没带两段专属色 (prov=%q key=%q)", prov, key)
+	}
+}
+
+// 调度单元行与各页同一套配色: 供应商段与 api_key 段各取各的专属色; 单 key 的供应商只有
+// 供应商色, 不出现 (key)。
+func TestDrawSettingsUnitColors(t *testing.T) {
+	cfg := writeFixture(t, fixtureConfigJSON)
+	m := settingsColorModel(t, cfg)
+	c := &tuiCanvas{cols: m.cols}
+	m.drawSettings(c, 40)
+	raw := c.b.String()
+	prov, key := m.upColors["p1"], m.keyColors["k1"]
+	want := tuiIndent + prov + "p1" + tuiReset + "(" + key + "k1" + tuiReset + ")"
+	if prov == "" || key == "" || !strings.Contains(raw, want) {
+		t.Errorf("调度单元行没带两段专属色 %q (prov=%q key=%q)", want, prov, key)
+	}
+	p2 := m.upColors["p2"]
+	if p2 == "" || !strings.Contains(raw, tuiIndent+p2+"p2"+tuiReset) {
+		t.Errorf("单 key 的调度单元应只带供应商色 %q", p2)
+	}
+}
+
+// settingsColorModel 造一个第 3 页的模型, 并画一帧让供应商 / api_key 的专属色就位:
+// 色按第 1 页供应商表的调度单元顺序分配, 所以先把 pulse.Cands 填成夹具里的三个调度单元。
+func settingsColorModel(t *testing.T, cfg string) *tuiModel {
+	t.Helper()
 	m := newTUIModel(cfg)
 	m.cols = 132
 	m.prio = newTuiEditor(cfg)
 	m.tab = tabSettings
+	if !m.prio.usable() {
+		t.Fatalf("编辑器装载失败: %v", m.prio.err)
+	}
 	m.prio.message, m.prio.msgAt = "", time.Time{}
-	_ = m.draw() // 画一帧才有供应商 / api_key 与逻辑名的专属色
-	c := &tuiCanvas{cols: m.cols}
-	m.drawSettings(c, 40)
-	raw := c.b.String()
-	if name, col := "g2", m.logicalColors["g2"]; col != "" && !strings.Contains(raw, col+name+tuiReset) {
-		t.Errorf("组名 %q 应带逻辑名专属色 %q", name, col)
+	m.pulse.Cands = []candView{
+		{ID: "p1/k1", Provider: "p1", Key: "k1", ProviderDisp: "p1", KeyDisp: "k1", KeyCount: 2, SoftCap: 1},
+		{ID: "p1/k2", Provider: "p1", Key: "k2", ProviderDisp: "p1", KeyDisp: "k2", KeyCount: 2, SoftCap: 1},
+		{ID: "p2/k3", Provider: "p2", Key: "k3", ProviderDisp: "p2", KeyDisp: "k3", KeyCount: 1, SoftCap: 1},
 	}
-	prov, key := m.upColors["p1"], m.keyColors["k1"]
-	if prov != "" && !strings.Contains(raw, prov+"p1"+tuiReset+"("+key+"k1"+tuiReset+")") {
-		t.Errorf("成员行的 供应商(key) 段没带两段专属色 (prov=%q key=%q)", prov, key)
-	}
+	_ = m.draw() // 画一帧才有专属色
+	return m
 }
