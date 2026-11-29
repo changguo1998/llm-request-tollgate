@@ -553,16 +553,28 @@ func (m *tuiModel) saveSettings() {
 	if e == nil {
 		return
 	}
-	// v1 配置的实体表与权重由生成器写 (§9): 设置页只做只读展示, 不往配置文件里写旧形状的
-	// upstreams / aliases, 免得把运行中的配置写成加载不了的样子。
-	if e.v1 != nil {
-		e.notice("v1 配置: 设置页只读, 请改配置源文件或用生成器")
-		return
-	}
 	weightChanged := e.usable() && e.dirty
 	gateChanged := e.gateDirty
 	if !weightChanged && !gateChanged {
 		return // 没有改动, 无事可做
+	}
+	// v1 配置: 只写顶层扁平调度参数 (它们是 v1 的字段); 权重与实体表由生成器写 (§9),
+	// 设置页不往配置文件里写旧形状的 upstreams / aliases, 免得把运行中的配置写成加载不了
+	// 的样子。
+	if e.v1 != nil {
+		if !gateChanged {
+			e.notice("v1 配置: 权重与实体表由生成器写, 设置页只读")
+			return
+		}
+		if err := e.saveGate(); err != nil {
+			e.fail("调度参数保存失败: " + err.Error())
+			return
+		}
+		m.prioHup()
+		if weightChanged {
+			e.notice("v1 配置: 权重与实体表由生成器写, 本次只保存了调度参数")
+		}
+		return
 	}
 	if gateChanged {
 		if err := e.saveGate(); err != nil {
