@@ -25,6 +25,31 @@ func migrateFixture(t *testing.T) *oldConfig {
 	return &old
 }
 
+// 迁移的表键与生成器同口径: 模型名只被一家 provider 提供时用模型名, 跨 provider 共用时
+// 加 provider 前缀 (§3.4)。
+func TestMigrateModelKeyPrefix(t *testing.T) {
+	old := &oldConfig{Upstreams: []oldUpstream{
+		{ID: "p1", BaseURL: "https://p1.example/v1", KeyEnv: "P1_KEY", Models: []oldModel{
+			{ID: "shared-model"}, {ID: "only-p1"},
+		}},
+		{ID: "p2", BaseURL: "https://p2.example/v1", KeyEnv: "P2_KEY", Models: []oldModel{
+			{ID: "shared-model"},
+		}},
+	}}
+	cfg, _, err := migrateConfig(old)
+	if err != nil {
+		t.Fatalf("迁移失败: %v", err)
+	}
+	for _, want := range []string{"p1-shared-model", "only-p1", "p2-shared-model"} {
+		if _, ok := cfg.Upstreams[want]; !ok {
+			t.Errorf("缺少候选键 %q, 得到 %v", want, sortedKeysOf(cfg.Upstreams))
+		}
+		if _, ok := cfg.Models[want]; !ok {
+			t.Errorf("缺少模型键 %q", want)
+		}
+	}
+}
+
 // 旧配置按 §9.3 的十条转成 v1: 五张表条数、头模板、报错类名、billing 组、候选链顺序、
 // 旧组展开、低性能豁免改写, 以及停用候选的丢弃清单。
 func TestMigrateConfig(t *testing.T) {
@@ -74,24 +99,24 @@ func TestMigrateConfig(t *testing.T) {
 	if k := cfg.ApiKeys["ustc-key"]; k == nil || k.Env != "TOLLGATE_USTC_KEY" {
 		t.Fatalf("api_keys[ustc-key] 不对: %+v", k)
 	}
-	if m := cfg.Models["ustc-kimi-k3.1-pro"]; m == nil || m.Name != "kimi-k3.1-pro" ||
+	if m := cfg.Models["kimi-k3.1-pro"]; m == nil || m.Name != "kimi-k3.1-pro" ||
 		!m.Reasoning || m.ContextWindow != 200000 {
 		t.Errorf("模型展示参数没带过来: %+v", m)
 	}
-	if u := cfg.Upstreams["arkcp-deepseek-v4-1-flash-economy"]; u == nil ||
+	if u := cfg.Upstreams["deepseek-v4-1-flash-economy"]; u == nil ||
 		u.Provider != "arkcp" || u.Key != "arkcp-key" ||
-		u.Model != "arkcp-deepseek-v4-1-flash-economy" {
+		u.Model != "deepseek-v4-1-flash-economy" {
 		t.Errorf("候选键不对: %+v", u)
 	}
-	if _, ok := cfg.Upstreams["ustc-disabled-model"]; ok {
+	if _, ok := cfg.Upstreams["disabled-model"]; ok {
 		t.Error("停用模型不该生成候选")
 	}
 
 	// §9.3 第 7 行: 候选链顺序 = 模型 priority 降序 -> provider priority 降序 -> 配置顺序。
 	want := []string{
-		"ustc-deepseek-v4-flash",            // 模型 priority 10
-		"arkcp-deepseek-v4-1-flash-economy", // 模型 priority 1
-		"ustc-deepseek-v4",                  // 模型 priority 0, provider 5 < 10 不影响这里
+		"deepseek-v4-flash",           // 模型 priority 10
+		"deepseek-v4-1-flash-economy", // 模型 priority 1
+		"deepseek-v4",                 // 模型 priority 0, provider 5 < 10 不影响这里
 	}
 	if got := cfg.Groups["deepseek-flash"]; !reflect.DeepEqual(got, want) {
 		t.Errorf("deepseek-flash 候选链应为 %v, 得到 %v", want, got)
@@ -99,8 +124,8 @@ func TestMigrateConfig(t *testing.T) {
 
 	// §9.3 第 6 行: 同一旧上游内同名 billing 的 U 合成 locks.quota 的组。
 	wantLocks := [][]string{
-		{"arkcp-deepseek-v4-1-flash-economy"},
-		{"ustc-deepseek-v4-flash", "ustc-deepseek-v4"},
+		{"deepseek-v4-1-flash-economy"},
+		{"deepseek-v4-flash", "deepseek-v4"},
 	}
 	if got := cfg.Locks[lockQuota]; !reflect.DeepEqual(got, wantLocks) {
 		t.Errorf("locks.quota 应为 %v, 得到 %v", wantLocks, got)
@@ -111,15 +136,15 @@ func TestMigrateConfig(t *testing.T) {
 
 	// §9.3 第 8 行: 旧组按成员顺序展开成 U 列表。
 	wantWorker := []string{
-		"ustc-deepseek-v4-flash", "arkcp-deepseek-v4-1-flash-economy",
-		"ustc-deepseek-v4", "ustc-glm-5.3",
+		"deepseek-v4-flash", "deepseek-v4-1-flash-economy",
+		"deepseek-v4", "glm-5.3",
 	}
 	if got := cfg.Groups["worker"]; !reflect.DeepEqual(got, wantWorker) {
 		t.Errorf("worker 组应为 %v, 得到 %v", wantWorker, got)
 	}
 	// §9.3 第 9 行: 低性能豁免的真实模型 id 转成 model:<新模型键>。
-	if got := cfg.LowPerfExempt; !reflect.DeepEqual(got, []string{"model:ustc-kimi-k3.1-pro"}) {
-		t.Errorf("低性能豁免应为 model:ustc-kimi-k3.1-pro, 得到 %v", got)
+	if got := cfg.LowPerfExempt; !reflect.DeepEqual(got, []string{"model:kimi-k3.1-pro"}) {
+		t.Errorf("低性能豁免应为 model:kimi-k3.1-pro, 得到 %v", got)
 	}
 	// §9.3 第 10 行: 顶层参数原样复制, 新增 rate_lock_sec 用缺省 0。
 	if cfg.IntervalSec != 0.5 || cfg.QuotaLockSec != 600 || *cfg.AbortTimeoutSec != 60 {
@@ -198,7 +223,7 @@ func TestMigrateLog(t *testing.T) {
 	if err := json.Unmarshal([]byte(rows[0]), &rec); err != nil {
 		t.Fatal(err)
 	}
-	if rec["upstream"] != "ustc-deepseek-v4-flash" || rec["provider"] != "ustc" || rec["key"] != "ustc-key" {
+	if rec["upstream"] != "deepseek-v4-flash" || rec["provider"] != "ustc" || rec["key"] != "ustc-key" {
 		t.Errorf("身份字段没改写: %v", rec)
 	}
 	if _, ok := rec["logical"]; !ok {

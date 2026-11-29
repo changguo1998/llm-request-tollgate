@@ -112,6 +112,43 @@ func (r *migrateReport) report() []string {
 
 // migrateConfig 按设计 §9.3 的十条规则把旧配置转成 v1 配置。
 // 明文 key 不迁移: 旧上游没有 key_env 时报错, 让用户先补环境变量名。
+// oldModelKeys 是迁移后 models / upstreams 的表键 (两张表同名, 与生成器同一口径):
+// 同一个真实模型名只被一家 provider 提供时, 表键就是模型名; 被多家共用时写成
+// <provider>-<模型名> (§3.4)。
+func oldModelKeys(old *oldConfig) map[[2]string]string {
+	providersOf := map[string]map[string]bool{}
+	for _, u := range old.Upstreams {
+		id := strings.TrimSpace(u.ID)
+		set := providersOf[id]
+		if set == nil {
+			set = map[string]bool{}
+			providersOf[id] = set
+		}
+		for _, m := range u.Models {
+			if mid := strings.TrimSpace(m.ID); mid != "" {
+				set[mid] = true
+			}
+		}
+	}
+	count := map[string]int{}
+	for _, set := range providersOf {
+		for mid := range set {
+			count[mid]++
+		}
+	}
+	out := map[[2]string]string{}
+	for id, set := range providersOf {
+		for mid := range set {
+			if count[mid] == 1 {
+				out[[2]string{id, mid}] = mid
+				continue
+			}
+			out[[2]string{id, mid}] = id + "-" + mid
+		}
+	}
+	return out
+}
+
 func migrateConfig(old *oldConfig) (*Config, *migrateReport, error) {
 	c := &Config{
 		Listen: old.Listen, LogPath: old.LogPath,
@@ -152,6 +189,7 @@ func migrateConfig(old *oldConfig) (*Config, *migrateReport, error) {
 	billing := map[string][][]string{} // 每个上游 -> 额度组成员列表 (按 billing 名聚合)
 	// 旧真实模型 id -> 新模型键 (低性能豁免名单按真实模型 id 声明, §9.3 第 9 条)。
 	modelKeyOf := map[string][]string{}
+	keys := oldModelKeys(old)
 	for ui, u := range old.Upstreams {
 		id := strings.TrimSpace(u.ID)
 		if id == "" {
@@ -182,8 +220,8 @@ func migrateConfig(old *oldConfig) (*Config, *migrateReport, error) {
 			if mid == "" {
 				return nil, nil, fmt.Errorf("upstream %s: models[%d] 没有 id", id, mi)
 			}
-			modelKey := id + "-" + mid
-			// §9.3 第 4 行: models[<旧 id>-<模型 id>], 展示参数原样复制。
+			modelKey := keys[[2]string{id, mid}]
+			// §9.3 第 4 行: models[<模型键>], 表键口径见 oldModelKeys; 展示参数原样复制。
 			c.Models[modelKey] = &Model{
 				Name: mid, Reasoning: m.Reasoning,
 				ThinkingLevelMap: m.ThinkingLevelMap,

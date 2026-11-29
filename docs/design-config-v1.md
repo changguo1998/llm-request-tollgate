@@ -528,8 +528,8 @@
 | 1 | `upstreams[i]` 的 `id` / `base_url` / `include_usage` / `errors` | `providers[<旧 id>]`, `name` 取旧 id; `error` 由旧的两档转成数组: 旧 `quota` → 类名 `quota`, 旧 `concurrency` → 类名 `concurrency`, 关键词与状态码原样复制 (类名与锁种同名即上对应锁, §4.6 第 5 条) |
 | 2 | `auth_header` + `key_prefix` + `headers` | 合并进 `providers[].headers`: `auth_header` 对应的头写成 `key_prefix + "${key}"`, 其余头原样并入 |
 | 3 | `key_env` | `api_keys[<旧 id>-key]`, `env` 取旧 `key_env`; 只有明文 `key` 没有 `key_env` 的上游报错 (旧明文 key 不迁移) |
-| 4 | `models[]` 每条 | `models[<旧 id>-<模型 id>]`, `name` 取旧模型 id, 展示参数原样复制 |
-| 5 | `models[]` 每条 | `upstreams[<旧 id>-<模型 id>]` = `{ provider, key, model }`; 负 `priority` (停用) 的条目丢弃并列入报告 |
+| 4 | `models[]` 每条 | `models[<模型键>]`, `name` 取旧模型 id, 展示参数原样复制; 模型键口径同 §3.4: 模型 id 只被一家 provider 提供时就是模型 id, 跨 provider 共用时 `<旧 id>-<模型 id>` |
+| 5 | `models[]` 每条 | `upstreams[<模型键>]` = `{ provider, key, model }` (键与第 4 行一致); 负 `priority` (停用) 的条目丢弃并列入报告 |
 | 6 | `models[].billing` | 同一旧上游内同名 `billing` 的 U 合成 `locks.quota` 的一个组 (组名 `quota`, 与 `quota_lock_group` 缺省值一致); 没写 `billing` 的不进组 (即默认按单 U 锁) |
 | 7 | 候选链顺序 (旧 `rebuildAliases` 排序) | `groups` 数组顺序: 模型 `priority` 降序 → provider `priority` 降序 → 配置顺序 → 模型 id |
 | 8 | 旧 `groups` (组 = 别名的别名) | 按旧成员顺序展开成 U 列表后写进新 `groups`, 展开后去重 |
