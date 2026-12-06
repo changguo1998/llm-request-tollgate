@@ -695,7 +695,7 @@ func TestModelsColumnGroups(t *testing.T) {
 	}
 	want := []string{
 		"上游",
-		"排队", "退避", "熔断",
+		"排队", "退避", "锁定",
 		"Token", "首字节", "性能",
 		"最近",
 	}

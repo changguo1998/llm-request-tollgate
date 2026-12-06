@@ -594,7 +594,7 @@ func perfCell(pts []perfPoint, now time.Time, shortWin, longWin time.Duration, u
 }
 
 // modelCols 是第 1 页模型/路由聚合表的列: 按类别从左到右排, 同类相邻 ——
-// 调度状态 (排队 / 退避 / 熔断锁), 流量 (Token = cached/total / 首字节 / 性能),
+// 调度状态 (排队 / 退避 / 锁定), 流量 (Token = cached/total / 首字节 / 性能),
 // 时间 (最近一次)。性能列是窗口内每笔请求 r* = m*(c/d)*(c/b)^(-g) 的算术平均 (单值)。
 // 全部按内容成长 (grow=true), 基准宽只贴标题/内容的典型宽度, 不留大补白 ——
 // 这样与第 1 页和其它表一样, 列与列之间视觉上只隔 1 格。
@@ -602,7 +602,8 @@ func modelCols() []tuiCol {
 	return []tuiCol{
 		// 首列是「上游」= 供应商 + 模型 (一行一个上游, 列内写 供应商/真模型 id)。
 		{"上游", 20, true, false, 4},
-		{"排队", 2, true, true, 0}, {"退避", 4, true, true, 4}, {"熔断", 5, true, true, 4},
+		// 「锁定」列写该候选最久的那把锁 (熔断 / 低性能 / 额度 …, 按锁种分色)。
+		{"排队", 2, true, true, 0}, {"退避", 4, true, true, 4}, {"锁定", 5, true, true, 4},
 		// Token 一格写 cached/total (两段各 4 字符); 首字节写 最近/短均/长均/谷 四段
 		// (短 = perfWin 性能窗, 长 = 统计窗 3h), 每段固定 3 字符 (整数 + 灰色小数到毫秒),
 		// 四段用空格分隔, 3 个空格 = 15。
