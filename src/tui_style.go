@@ -14,9 +14,18 @@ const (
 	tuiRed   = "\x1b[31m"
 	tuiGreen = "\x1b[32m"
 	tuiYell  = "\x1b[33m"
-	// tuiRedBright 是额度锁的浅红 (亮红): 与熔断锁的正红同属错误类, 用明度区分「钱」
+	// tuiBlue 是并发锁的蓝 (标准蓝): 并发锁只抑制超发试探, 属「调度节流」一类,
+	// 与错误 / 金额 / 降级三类分开, 用蓝最不容易和红黄绿撞。
+	tuiBlue = "\x1b[34m"
+	// tuiRedBright 是额度锁的亮红: 与熔断锁的正红同属错误类, 用明度区分「钱」
 	// (额度) 与「坏」(熔断), 与 91 系亮色变体保持同一套风格。
 	tuiRedBright = "\x1b[91m"
+	// tuiYellBright 是退避的亮黄: 与低性能锁的黄同属等待与降级一类, 用明度区分
+	// 「等一会儿」(退避) 与「慢到降级」(低性能), 与 93 系亮色变体同一套风格。
+	tuiYellBright = "\x1b[93m"
+	// tuiMagentaBright 是频率锁的亮品红: 与额度锁同属「配额」类, 用色相区分额度
+	// (亮红) 与频率 (亮品红), 明度与 91 / 93 / 94 一致。
+	tuiMagentaBright = "\x1b[95m"
 	// tuiTitle 是 settings 页各区标题的颜色 (亮青, 区别于红/黄/绿的语义色)。
 	tuiTitle = "\x1b[36m"
 	// tuiLive 是接收中实时性能的颜色 (青): 只标出「这一段正在收」, 不参与状态含义,
@@ -115,10 +124,14 @@ func numberColor(idx int) string {
 // 颜色标准 (全 TUI 一套, 新增画面前先对照这张表):
 //
 //	绿   = 健康 (live / 事件正文的 ok(200) / 错误数 0)
-//	红   = 错误与锁 (事件正文的 fail(...) / 错误 / 熔断锁 / 额度锁 / 并发锁 / 连续错误 > 0)
-//	黄   = 等待与降级 (事件正文的 switch / retry / 退避 / 低性能锁 / 排队 / 超发试探 / 顶部错误提示;
+//	红   = 错误 (事件正文的 fail(...) / abort(...) / 连续错误 > 0 / 顶部的 no-state)
+//	黄   = 等待与降级 (事件正文的 switch / retry / 排队 / 超发试探 / 顶部错误提示;
 //	      以及触发低性能阈值时的警示上色: 首字节时延上在阶段链 send 格, 解码时长上在 recv 格,
 //	      命中低吞吐绝对/相对门槛时上在实时性能数字 —— 只警示, 不触发锁)
+//	锁色 = 六种锁固定一套 (见 lockColor, 全项目同用, 不按表另立): quota 亮红 91 /
+//	      rate 亮品红 95 / concurrency 蓝 34 / breaker 红 31 / backoff 亮黄 93 / lowperf 黄 33。
+//	      用在: 第 1 页上游表锁格 / 模型表锁列 / 请求表链尾的卡住词与 reject(...) 里的
+//	      锁种 / 第 2 页事件正文里 lock(...) 与 reject(...) 的锁种词
 //	灰   = 说明 (标题 / 单位 / 位置行 / 空; 深色主题是亮黑, 浅色主题是浅蓝, 见 tuiGrayByTheme)
 //	青   = 接收中这一段的实时性能 (第 1 页阶段链尾; 无状态含义, 只表示正在收;
 //	      命中低吞吐绝对/相对门槛时改黄, 见 flow.SlowPerf)
@@ -141,6 +154,46 @@ func colorCount(n int) string {
 		return tuiRed + strconv.Itoa(n) + tuiReset
 	}
 	return tuiGreen + "0" + tuiReset
+}
+
+// lockColor 是六种锁到颜色的统一映射: 全项目凡按锁种上色的地方都走这里 (第 1 页上游表
+// 锁格与模型表锁列、请求表链尾的卡住词与 reject(...) 里的锁种、第 2 页事件正文里
+// lock(...) 与 reject(...) 的锁种词), 不在各表各写一套。
+// 空串与未知锁种 (老对端载荷 / 兜底) 按熔断的红, 与升级前一致。
+func lockColor(kind string) string {
+	switch kind {
+	case lockQuota:
+		return tuiRedBright
+	case lockRate:
+		return tuiMagentaBright
+	case lockConcurrency:
+		return tuiBlue
+	case lockBackoff:
+		return tuiYellBright
+	case lockLowPerf:
+		return tuiYell
+	}
+	return tuiRed
+}
+
+// isLockKind 判断一个词是不是六种锁之一 (用在链尾卡住词的首词这种裸词位置)。
+func isLockKind(word string) bool {
+	for _, k := range lockKinds {
+		if k == word {
+			return true
+		}
+	}
+	return false
+}
+
+// paintGateWord 给请求表链尾的卡住词上锁种色 (整词一起, 如 quota 05:00 / backoff 8s);
+// 首词不是锁种的 (interval / sent) 原样返回。
+func paintGateWord(g string) string {
+	kind, _, _ := strings.Cut(g, " ")
+	if !isLockKind(kind) {
+		return g
+	}
+	return lockColor(kind) + g + tuiReset
 }
 
 // tuiIndent 是所有行的左边界缩进: 标题、状态、页签、表格与键位提示都从同一列

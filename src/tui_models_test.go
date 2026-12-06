@@ -222,7 +222,7 @@ func TestDrawModelsRouteCells(t *testing.T) {
 		ttfbNum(100) + " " + ttfbNum(200) + " " + ttfbNum(200) + " " + ttfbNum(100),
 		// 性能四段: 单样本 (500 t/s, 无参数退原始速率) 四段同值; 整数 500 + 灰色 0 (500.0)。
 		strings.Repeat("500"+gray("0")+" ", 3) + "500" + gray("0"),
-		tuiYell + "8s" + tuiReset,
+		tuiYellBright + "8s" + tuiReset,
 		tuiRed + "05:00" + tuiReset,
 	} {
 		if !strings.Contains(c.b.String(), want) {
@@ -365,6 +365,9 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	if want := tuiRedBright + "01:00" + tuiReset; row1[4] != want {
 		t.Errorf("u1 的 quota 格应为 %q, 得到 %q", want, row1[4])
 	}
+	if want := tuiMagentaBright + "30s" + tuiReset; row1[5] != want {
+		t.Errorf("u1 的 rate 格应为 %q, 得到 %q", want, row1[5])
+	}
 	// 只有熔断锁的行在上游表没有任何锁格 (恢复态也不写 00:00)。
 	row3 := m.upstreamRow(m.pulse.Cands[2], kinds)
 	if len(row3) != 4+len(kinds) {
@@ -377,23 +380,47 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	}
 }
 
-// 锁格: 锁着写剩余时间, 恢复探测中固定写 00:00, 没锁留空; 上游粒度锁种一律亮红。
+// 锁格: 锁着写剩余时间, 恢复探测中固定写 00:00, 没锁留空; 颜色按锁种走统一映射。
 func TestLockCell(t *testing.T) {
 	cases := []struct {
 		name    string
+		kind    string
 		ms      int64
 		recover bool
 		want    string
 	}{
-		{"没锁", 0, false, ""},
-		{"额度锁", 300000, false, tuiRedBright + "05:00" + tuiReset},
-		{"并发锁", 60000, false, tuiRedBright + "01:00" + tuiReset},
-		{"恢复探测中", 0, true, tuiRedBright + "00:00" + tuiReset},
-		{"有剩余时按剩余显示", 300000, true, tuiRedBright + "05:00" + tuiReset},
+		{"没锁", lockQuota, 0, false, ""},
+		{"额度锁", lockQuota, 300000, false, tuiRedBright + "05:00" + tuiReset},
+		{"频率锁", lockRate, 30000, false, tuiMagentaBright + "30s" + tuiReset},
+		{"并发锁", lockConcurrency, 60000, false, tuiBlue + "01:00" + tuiReset},
+		{"退避", lockBackoff, 8000, false, tuiYellBright + "8s" + tuiReset},
+		{"熔断锁", lockBreaker, 300000, false, tuiRed + "05:00" + tuiReset},
+		{"低性能锁", lockLowPerf, 300000, false, tuiYell + "05:00" + tuiReset},
+		{"恢复探测中", lockQuota, 0, true, tuiRedBright + "00:00" + tuiReset},
+		{"有剩余时按剩余显示", lockQuota, 300000, true, tuiRedBright + "05:00" + tuiReset},
 	}
 	for _, c := range cases {
-		if got := lockCell(c.ms, c.recover); got != c.want {
+		if got := lockCell(c.kind, c.ms, c.recover); got != c.want {
 			t.Errorf("%s: 期望 %q, 得到 %q", c.name, c.want, got)
+		}
+	}
+}
+
+// 锁色统一映射 (全项目一套): 六种锁各一色, 空串 / 未知锁种按熔断的红。
+func TestLockColorMap(t *testing.T) {
+	want := map[string]string{
+		lockQuota:       tuiRedBright,
+		lockRate:        tuiMagentaBright,
+		lockConcurrency: tuiBlue,
+		lockBreaker:     tuiRed,
+		lockBackoff:     tuiYellBright,
+		lockLowPerf:     tuiYell,
+		"":              tuiRed,
+		"unknown":       tuiRed,
+	}
+	for kind, col := range want {
+		if got := lockColor(kind); got != col {
+			t.Errorf("lockColor(%q) 应为 %q, 得到 %q", kind, col, got)
 		}
 	}
 }

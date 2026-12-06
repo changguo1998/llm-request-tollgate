@@ -90,6 +90,41 @@ func TestFlowGridAlign(t *testing.T) {
 	}
 }
 
+// 链尾颜色: 卡住词整词按锁种上统一锁色; reject(...) 整词黄字但括号里的锁种保持锁色;
+// fail(quota) 里的 quota 是错误归类, 不上锁色; 进了链尾但不是锁种的词 (interval) 原样。
+func TestFlowTailLockColor(t *testing.T) {
+	m := newTUIModel("cfg")
+	seg := make([]float64, stageCount)
+	for _, tc := range []struct{ gate, want string }{
+		{"quota 05:00", tuiRedBright + "quota 05:00" + tuiReset},
+		{"breaker 05:00", tuiRed + "breaker 05:00" + tuiReset},
+		{"backoff 8s", tuiYellBright + "backoff 8s" + tuiReset},
+		{"lowperf 05:00", tuiYell + "lowperf 05:00" + tuiReset},
+	} {
+		tail := m.stageTail(flow{Gate: tc.gate}, flowTry{Cur: stageSem, Segs: seg})
+		if len(tail) != 1 || tail[0] != tc.want {
+			t.Errorf("卡住词 %q 应为 %q, 得到 %v", tc.gate, tc.want, tail)
+		}
+	}
+	// 频率 / 并发锁不是链尾的卡住细节 (isGateDetail 只认 quota / breaker / lowperf / backoff)。
+	for _, gate := range []string{"rate 30s", "concurrency 01:00", "interval 2s"} {
+		if tail := m.stageTail(flow{Gate: gate}, flowTry{Cur: stageSem, Segs: seg}); len(tail) != 0 {
+			t.Errorf("%q 不该进链尾, 得到 %v", gate, tail)
+		}
+	}
+	// 结局词 reject(...) 黄字, 里面的锁种保持锁色。
+	tr := flowTry{Cur: stageSem, Segs: seg, Fail: "reject(rate 30s)"}
+	want := paintOver(tuiYell, "reject("+tuiMagentaBright+"rate"+tuiReset+" 30s)")
+	if tail := m.stageTail(flow{}, tr); len(tail) != 1 || tail[0] != want {
+		t.Errorf("reject 结局应为 %q, 得到 %v", want, tail)
+	}
+	// fail(quota) 的 quota 是错误归类, 不上锁色 (整词红)。
+	tr = flowTry{Cur: stageSend, Segs: seg, Fail: "fail(quota)"}
+	if tail := m.stageTail(flow{}, tr); len(tail) != 1 || tail[0] != paintOver(tuiRed, "fail(quota)") {
+		t.Errorf("fail 归类词不该上锁色, 得到 %v", tail)
+	}
+}
+
 // 阶段网格折行: 位排不下时折行, 折出的新显示行接着往下排; 每块总宽不超阶段列宽;
 // 链尾挂在最后一行末尾; 阶段词折行后仍按序齐全。
 func TestFlowGridWrap(t *testing.T) {

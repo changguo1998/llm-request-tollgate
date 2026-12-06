@@ -49,14 +49,14 @@ func upstreamLockKinds(cands []candView) []string {
 
 // lockCell 画上游表的一格锁状态 (§6 第 5 行): 锁着 = 剩余时间, 恢复探测中 = 固定 00:00
 // (锁已到期但探测未结束, 仍然挡路; 探测通过/重锁后才变), 没锁 = 空串 —— 列标题写着
-// 锁种, 这一格只在真锁着的时候有内容。上游粒度锁种一律亮红; 按候选记账的熔断与低性能
-// 锁不在这里 (模型表那列按原因分红/黄)。
-func lockCell(lockMs int64, recover bool) string {
+// 锁种, 这一格只在真锁着的时候有内容。颜色按锁种走统一映射 (lockColor); 按候选记账的
+// 熔断与低性能锁不在这里 (模型表那列另画)。
+func lockCell(kind string, lockMs int64, recover bool) string {
 	if lockMs > 0 {
-		return tuiRedBright + durStr(time.Duration(lockMs)*time.Millisecond) + tuiReset
+		return lockColor(kind) + durStr(time.Duration(lockMs)*time.Millisecond) + tuiReset
 	}
 	if recover {
-		return tuiRedBright + "00:00" + tuiReset
+		return lockColor(kind) + "00:00" + tuiReset
 	}
 	return ""
 }
@@ -156,7 +156,7 @@ func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
 	}
 	row := []string{m.schedName(cand), conc, queue, colorCount(cand.ErrStrk)}
 	for _, k := range kinds {
-		row = append(row, lockCell(left[k], recover[k]))
+		row = append(row, lockCell(k, left[k], recover[k]))
 	}
 	return row
 }
@@ -239,16 +239,13 @@ func (m *tuiModel) modelRouteLines(rows []*modelRow) []modelLine {
 		}
 	}
 	for i, r := range rows {
-		// 队列的锁都画在队列表里: 退避 = 黄 (等待), 锁按原因分色 —— 熔断锁 = 红 (错误),
-		// 低性能锁 = 黄 (慢到降级, 与退避同为等待/降级一类, 但分属不同列)。
-		paused := colorDur(r.PausedMs, tuiYell)
-		lockColor := tuiRed
-		if r.LockWhy == lowPerfReason {
-			lockColor = tuiYell
-		}
-		lock := colorDur(r.LockMs, lockColor)
+		// 队列的锁都画在队列表里: 退避 = 亮黄 (等待), 锁按锁种走统一映射 (lockColor,
+		// 与上游表锁格、请求表链尾、事件页的锁词同一套色)。
+		paused := colorDur(r.PausedMs, tuiYellBright)
+		lockCol := lockColor(r.LockWhy)
+		lock := colorDur(r.LockMs, lockCol)
 		if r.LockMs <= 0 && r.LockRecover {
-			lock = lockColor + "00:00" + tuiReset
+			lock = lockCol + "00:00" + tuiReset
 		}
 		// 粘性偏好标记: 该逻辑名当前粘性选中的候选在 上游/模型 前标 *。标记位固定
 		// 2 格, 作行前缀不进列宽: 非偏好行 2 空格, 偏好行 空格+*, 上游名与列名行

@@ -144,8 +144,19 @@ func TestColorEventBody(t *testing.T) {
 			paintOver(tuiYell, "switch("+sched+"/real-2)") + " → sem(" + sched + ")"},
 		// 同候选重试: 参数里没有专属色时整词黄字
 		{"retry(u1/real-1) → sem(u1)", tuiYell + "retry(u1/real-1)" + tuiReset + " → sem(u1)"},
-		{"send → fail(502)", "send → " + tuiRed + "fail(502)" + tuiReset},             // 失败结局红字
-		{"sem → reject(quota 05:00)", "sem → reject(quota 05:00)"},                    // 参数不是供应商
+		{"send → fail(502)", "send → " + tuiRed + "fail(502)" + tuiReset}, // 失败结局红字
+		// 发出前被挡: 正文其余文字是前景色, 括号里的锁种按统一锁色
+		{"sem → reject(quota 05:00)", "sem → reject(" + tuiRedBright + "quota" + tuiReset + " 05:00)"},
+		{"sem → reject(rate 30s)", "sem → reject(" + tuiMagentaBright + "rate" + tuiReset + " 30s)"},
+		{"sem → reject(backoff-timeout)", "sem → reject(backoff-timeout)"}, // 带连字符的退避超时不是锁种
+		// 锁 / 探测事件的正文: 锁种词按统一锁色, 其余保持前景色
+		{"lock(quota 05:00)", "lock(" + tuiRedBright + "quota" + tuiReset + " 05:00)"},
+		{"lock(lowperf peak 2.0 / avg 1.0 05:00)",
+			"lock(" + tuiYell + "lowperf" + tuiReset + " peak 2.0 / avg 1.0 05:00)"},
+		{"probe → fail(timeout) → lock(breaker 05:00)",
+			"probe → " + tuiRed + "fail(timeout)" + tuiReset + " → lock(" + tuiRed + "breaker" + tuiReset + " 05:00)"},
+		{"backoff", tuiYellBright + "backoff" + tuiReset},                             // 退避事件的裸词
+		{"send → fail(quota)", "send → " + paintOver(tuiRed, "fail(quota)")},          // fail 的参数是错误归类, 不是锁
 		{"new(gpt-5) → sem(nope)", "new(gpt-5) → sem(nope)"},                          // 配置里没有的上游
 		{"send → recv → ok(200)", "send → recv → " + tuiGreen + "ok(200)" + tuiReset}, // 收尾词绿字
 		{"probe → ok", "probe → ok"},                                                  // 探测成功不是收尾词, 不上色

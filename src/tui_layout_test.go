@@ -952,7 +952,7 @@ func TestColorStandard(t *testing.T) {
 	raw := m.draw()
 	for _, want := range []string{
 		tuiRedBright + "10:00" + tuiReset, // 额度锁 (红)
-		tuiYell + "8s" + tuiReset,         // 退避
+		tuiYellBright + "8s" + tuiReset,   // 退避 (亮黄)
 		tuiRed + "05:00" + tuiReset,       // 熔断锁 (红)
 		tuiYell + "05:00" + tuiReset,      // 低性能锁 (黄)
 	} {

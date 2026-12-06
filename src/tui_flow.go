@@ -148,7 +148,7 @@ func colorStage(yes bool, s string) string {
 func (m *tuiModel) stageTail(f flow, tr flowTry) []string {
 	var tail []string
 	if tr.Cur >= 0 && isGateDetail(f.Gate) {
-		tail = append(tail, f.Gate)
+		tail = append(tail, paintGateWord(f.Gate))
 	}
 	if tr.Cur == stageRecv {
 		if s := m.livePerf(f); s != "" {
@@ -160,7 +160,7 @@ func (m *tuiModel) stageTail(f flow, tr flowTry) []string {
 		}
 	}
 	if tr.Fail != "" {
-		tail = append(tail, colorTryFail(tr.Fail))
+		tail = append(tail, colorTryFail(paintLockKindTokens(tr.Fail)))
 	}
 	return tail
 }
@@ -187,11 +187,12 @@ func (m *tuiModel) livePerf(f flow) string {
 }
 
 // colorTryFail 给链尾的结局词上色: fail(...) 红字 (失败), reject(...) 黄字 (被挡)。
+// 用 paintOver 叠色, 词内已经上好的锁种色 (reject(quota 05:00) 里的 quota) 不被覆盖。
 func colorTryFail(s string) string {
 	if strings.HasPrefix(s, "fail") {
-		return tuiRed + s + tuiReset
+		return paintOver(tuiRed, s)
 	}
-	return tuiYell + s + tuiReset
+	return paintOver(tuiYell, s)
 }
 
 // segStr 只决定耗时怎么显示 (内部仍按秒的小数算): 不足 1s 精确到 0.1s (整 0 写 0s),

@@ -427,11 +427,37 @@ func paintOver(color, s string) string {
 	return color + strings.ReplaceAll(s, tuiReset, tuiReset+color) + tuiReset
 }
 
-// colorEventBody 给事件正文上色: 失败结局 fail(原因) 红字, 异常过渡词 switch / retry
-// 黄字, 成功收尾词 ok(200) 绿字; 阶段词参数里的调度单元 (供应商 + api_key) 取各页同款
-// 专属色 (queue 只写模型、new 写逻辑名、reject 写原因, 都不上色), 其余文字保持终端前景色。
+// eventLockKindRe 匹配 lock(...) / reject(...) 里紧跟的锁种词: 只认这两种位置
+// (fail(quota) 的 quota 是错误归类, 不是锁, 不上锁种色), 且要求前面是词边界 (unlock(
+// 这类不算)、锁种后面是空格或右括号 (reject(backoff-timeout) 这类带连字符的词不算锁种)。
+var eventLockKindRe = regexp.MustCompile(`\b(?:lock|reject)\((?:quota|rate|concurrency|breaker|backoff|lowperf)[)\s]`)
+
+// paintLockKindTokens 给事件正文 / 请求表结局词里的锁种上统一锁种色 (lockColor):
+// 只给锁种词本身换色, 括号、时长与后面的词保持原样。
+func paintLockKindTokens(s string) string {
+	return eventLockKindRe.ReplaceAllStringFunc(s, func(tok string) string {
+		i := strings.IndexByte(tok, '(')
+		kind := strings.TrimRight(tok[i+1:], ") ")
+		return tok[:i+1] + lockColor(kind) + kind + tuiReset + tok[i+1+len(kind):]
+	})
+}
+
+// paintBareLockWord 给不带括号的裸锁词上锁种色: 退避事件的正文只有 backoff 一个词。
+func paintBareLockWord(s string) string {
+	if isLockKind(s) {
+		return lockColor(s) + s + tuiReset
+	}
+	return s
+}
+
+// colorEventBody 给事件正文上色: 锁种词按统一映射 (lockColor), 失败结局 fail(原因) 红字,
+// 异常过渡词 switch / retry 黄字, 成功收尾词 ok(200) 绿字; 阶段词参数里的调度单元
+// (供应商 + api_key) 取各页同款专属色 (queue 只写模型、new 写逻辑名、reject 写原因,
+// 都不上色), 其余文字保持终端前景色。
 func (m *tuiModel) colorEventBody(s string) string {
 	s = m.colorStageWords(s)
+	s = paintLockKindTokens(s)
+	s = paintBareLockWord(s)
 	s = eventFailRe.ReplaceAllStringFunc(s, func(tok string) string { return paintOver(tuiRed, tok) })
 	s = eventAbortRe.ReplaceAllStringFunc(s, func(tok string) string { return paintOver(tuiRed, tok) })
 	return eventOKRe.ReplaceAllString(s, tuiGreen+"$1$2"+tuiReset)

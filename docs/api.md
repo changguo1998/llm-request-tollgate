@@ -282,6 +282,8 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
   `model` 显示. 仅仅首字节慢、没有触发锁的请求不发事件. TUI 显示时把同一秒内同一请求的
   `stage` / `ok` / `error` 事件折叠成一条链 (桥接阶段去重, 取信息量更多的表达), 跨秒拆条;
   正文用终端前景色, `fail(...)` 红字, `switch` / `retry` 黄字, 收尾词 `ok(200)` 绿字,
+  `lock(...)` / `reject(...)` 里的锁种词按锁色 (quota 亮红 / rate 亮品红 / concurrency 蓝 /
+  breaker 红 / backoff 亮黄 / lowperf 黄),
   供应商名与 api_key 名各带专属色 (供应商一套色队列, api_key 一套, 同一家之内的 key 各
   一色), `events` 标识列的逻辑名带专属色 (按窗口内请求的结束时刻做 10min
   高斯衰减求和排序, 同权重按字典序).
@@ -295,7 +297,7 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 { "version": "1fc741d" }
 ```
 
-- `version`: 语义化版本号 (当前 `1.4.0`), 定义在 `src/version.go` 的 `var version`,
+- `version`: 语义化版本号 (当前 `1.5.0`), 定义在 `src/version.go` 的 `var version`,
   随代码变更递增 (规则见根目录 AGENTS.md); 常规构建直接用源码里的版本,
   发布构建可用 `make VERSION=x build` 覆盖注入, 都不经 make 时回退为二进制嵌入的
   git 提交号, 都拿不到写 `dev`.
