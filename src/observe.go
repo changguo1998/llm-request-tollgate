@@ -95,17 +95,20 @@ type candModelLock struct {
 	Upstream string `json:"upstream"`
 	Display  string `json:"display"`
 	Model    string `json:"model"`
-	Queue    int    `json:"queue"`     // 该真实模型的队列长度
-	Fails    int    `json:"fails"`     // 连续错误数
-	PausedMs int64  `json:"paused_ms"` // > 0 = 退避中, 剩这么久
-	LeftMs   int64  `json:"left_ms"`   // > 0 = 模型定时锁, 剩这么久
-	Why      string `json:"why"`       // breaker | lowperf
+	Queue    int    `json:"queue"`             // 该真实模型的队列长度
+	Fails    int    `json:"fails"`             // 连续错误数
+	PausedMs int64  `json:"paused_ms"`         // > 0 = 退避中, 剩这么久
+	LeftMs   int64  `json:"left_ms"`           // > 0 = 模型定时锁, 剩这么久
+	Recover  bool   `json:"recover,omitempty"` // 锁已到期待恢复探测: LeftMs 为 0, 界面显示 00:00
+	Why      string `json:"why"`               // breaker | lowperf
 }
 
 // candGroup 是某上游一个记账组的瞬时状态 (额度锁剩余)。组名空串 = 默认组。
+// LockMs <= 0 且 Recover 时是恢复态: 剩余固定按 00:00 显示, 探测通过才消失。
 type candGroup struct {
-	Name   string `json:"name"`
-	LockMs int64  `json:"lock_ms,omitempty"` // > 0 = 该组在额度锁内, 剩这么久
+	Name    string `json:"name"`
+	LockMs  int64  `json:"lock_ms,omitempty"` // > 0 = 该组在额度锁内, 剩这么久
+	Recover bool   `json:"recover,omitempty"`
 }
 
 // candView 是一个调度单元 (provider, key) 的瞬时调度状态。身份按 §7.1 第 2 条给全:
@@ -118,22 +121,25 @@ type candView struct {
 	KeyDisp      string `json:"key_disp"`      // key 的显示名
 	// KeyCount 是该 provider 被几把 api_key 引用 (界面省略单 key 的 (key) 用): 1 = 只有一把;
 	// 老对端没有这个字段 (0), 界面按多把处理, 与升级前一样保留 key。
-	KeyCount   int             `json:"key_count,omitempty"`
-	Display    string          `json:"display"` // provider-1(key-1)
-	Queue      int             `json:"queue"`   // 流量队列
-	ModelQueue int             `json:"model_queue"`
-	InFlight   int             `json:"in_flight"`
-	SoftCap    int             `json:"soft_cap"`
-	Probing    bool            `json:"probing"`
-	ErrStrk    int             `json:"err_streak"`       // 该上游下最大的连续错误数
-	PausedMs   int64           `json:"paused_ms"`        // > 0 = 至少一个模型在退避, 取最久的
-	LockMs     int64           `json:"lock_ms"`          // > 0 = 至少一个额度组在锁中, 取最久的
-	LockWhy    string          `json:"lock_why"`         // quota
-	Groups     []candGroup     `json:"groups,omitempty"` // 该上游声明的额度组 (按配置顺序)
-	Models     []candModelLock `json:"models,omitempty"` // 每个真实模型的队列 / 退避 / 熔断锁
-	ConcMs     int64           `json:"conc_lock_ms"`     // > 0 = 并发锁 (只锁试探)
-	NextMs     int64           `json:"next_ms"`          // 距下次出队节拍
-	LastTps    float64         `json:"-"`                // 保留: TPS 从日志读, 不在这里
+	KeyCount   int    `json:"key_count,omitempty"`
+	Display    string `json:"display"` // provider-1(key-1)
+	Queue      int    `json:"queue"`   // 流量队列
+	ModelQueue int    `json:"model_queue"`
+	InFlight   int    `json:"in_flight"`
+	SoftCap    int    `json:"soft_cap"`
+	Probing    bool   `json:"probing"`
+	ErrStrk    int    `json:"err_streak"` // 该上游下最大的连续错误数
+	PausedMs   int64  `json:"paused_ms"`  // > 0 = 至少一个模型在退避, 取最久的
+	LockMs     int64  `json:"lock_ms"`    // > 0 = 至少一个额度组在锁中, 取最久的
+	LockWhy    string `json:"lock_why"`   // quota
+	// LockRecover: 有锁已到期待恢复探测 (LockMs 可能为 0): 界面按 00:00 显示, 探测通过
+	// 或判定失败重锁后才变。探测期间必须一直可见, 否则恢复卡死时界面看不出异常。
+	LockRecover bool            `json:"lock_recover,omitempty"`
+	Groups      []candGroup     `json:"groups,omitempty"` // 该上游声明的额度组 (按配置顺序)
+	Models      []candModelLock `json:"models,omitempty"` // 每个真实模型的队列 / 退避 / 熔断锁
+	ConcMs      int64           `json:"conc_lock_ms"`     // > 0 = 并发锁 (只锁试探)
+	NextMs      int64           `json:"next_ms"`          // 距下次出队节拍
+	LastTps     float64         `json:"-"`                // 保留: TPS 从日志读, 不在这里
 }
 
 // stickyView 是某个逻辑名当前的粘性偏好候选 (观测面只读, 参与第 1 页的 * 标记与

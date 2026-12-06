@@ -60,6 +60,40 @@ func TestCandViewsLongestGroupLockAndOrder(t *testing.T) {
 	}
 }
 
+// 锁到期待恢复探测期间 (剩余 0ms, 仍算锁定) 也要出现在观测面: 锁种进 groups 并带
+// recover 标记 (界面据此固定显示 00:00), 不在探测期间从界面上消失。
+func TestCandViewsRecoveringLockVisible(t *testing.T) {
+	cfg := testConfig(t, "http://127.0.0.1:1/v1")
+	on := true
+	cfg.ProbeEnabled = &on
+	cfg.Models["m1"].Name = "real-a"
+	a := appWithGate(t, cfg, GateCfg{})
+
+	c := a.cands["u1"]
+	c.mu.Lock()
+	// 到期 (until 在过去) 且已认领探测: 恢复态, lockedLeft 为 0 但仍算锁定。
+	c.locks[lockBreaker] = lockState{reason: lockBreaker, until: time.Now().Add(-time.Second), recover: true, probing: true}
+	c.mu.Unlock()
+
+	vs := a.candViews()
+	if len(vs) != 1 {
+		t.Fatalf("应合成 1 行, 得到 %d", len(vs))
+	}
+	v := vs[0]
+	if !v.LockRecover {
+		t.Errorf("恢复态锁应让 LockRecover 为 true: %+v", v)
+	}
+	if v.LockMs != 0 || v.LockWhy != lockBreaker {
+		t.Errorf("恢复态没有剩余时间, 原因应记 breaker: %+v", v)
+	}
+	if len(v.Groups) != 1 || v.Groups[0].Name != lockBreaker || !v.Groups[0].Recover || v.Groups[0].LockMs != 0 {
+		t.Errorf("锁种快照应带 recover 标记且剩余为 0: %+v", v.Groups)
+	}
+	if len(v.Models) != 1 || !v.Models[0].Recover || v.Models[0].LeftMs != 0 || v.Models[0].Why != lockBreaker {
+		t.Errorf("模型视角应带恢复标记: %+v", v.Models)
+	}
+}
+
 // 调度单元快照带上「该 provider 有几把 api_key」: 多 key 的供应商 key_count 为 2, 界面
 // 据此保留 (key); 同一家的两个调度单元各占一行。
 func TestCandViewsMultiKey(t *testing.T) {

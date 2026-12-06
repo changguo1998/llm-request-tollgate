@@ -416,6 +416,96 @@ func TestRecoveryBreakerProbeIgnoresTTFBGate(t *testing.T) {
 	waitUnlocked(t, app.cands["u1"], "熔断锁 200 即解锁 (不看 TTFB)")
 }
 
+// --- 探测请求自身的错误: 整体超时 / 读体失败 / panic 兜底 ---
+
+// probingOf 读该候选某锁种此刻的 probing 标记 (断言"探测已结算"用)。
+func probingOf(c *cand, kind string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.locks[kind].probing
+}
+
+// recoverAppWithTimeout 起一个探测整体时限很短的 App: response_header_sec 同时是
+// transport 等头时限与探测整体时限 (建连 + 等头 + 读体)。
+func recoverAppWithTimeout(t *testing.T, srvURL string, sec float64) *App {
+	t.Helper()
+	cfg := recoverCfg(t, srvURL, true)
+	cfg.ResponseHeaderSec = sec
+	cfg.StreamIdleSec = 5 // 非零: 别让夹具统一覆盖超时 (要的就是短等头)
+	return appWithGate(t, cfg, GateCfg{})
+}
+
+// 探测整体超时 (上游迟迟不回响应头): 按失败重锁, probing 复位, 可以等下一轮再探。
+func TestRecoveryProbeTimeoutRelocks(t *testing.T) {
+	up := &slowCountUp{status: http.StatusOK, delay: 400 * time.Millisecond}
+	srv := httptest.NewServer(up)
+	t.Cleanup(srv.Close)
+	app := recoverAppWithTimeout(t, srv.URL, 0.1) // 100ms
+
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
+	waitHits(t, up, 1)
+	// 等待探测在整体时限处结算 (重锁回未来, probing 复位)。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if locked, left, reason := app.cands["u1"].locked(); locked && reason == lockBreaker && left > 0 && !probingOf(app.cands["u1"], lockBreaker) {
+			return
+		}
+		if time.Now().After(deadline) {
+			locked, left, reason := app.cands["u1"].locked()
+			t.Fatalf("探测超时后应按原锁时长重锁: locked=%v reason=%s left=%v", locked, reason, left)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// 探测读体失败 (200 头 + 截断体, 没有整体超时参与): 按失败重锁, 不当成可达。
+func TestRecoveryProbeBodyReadFailRelocks(t *testing.T) {
+	// 声明比实际写出更长的 Content-Length, 客户端读体会得到 unexpected EOF。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":"x"}`))
+	}))
+	t.Cleanup(srv.Close)
+	app := recoverAppWithTimeout(t, srv.URL, 5)
+
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
+	// 等到探测结算 (锁被重锁回未来)。
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if locked, left, reason := app.cands["u1"].locked(); locked && reason == lockBreaker && left > 0 && !probingOf(app.cands["u1"], lockBreaker) {
+			return
+		}
+		if time.Now().After(deadline) {
+			locked, left, reason := app.cands["u1"].locked()
+			t.Fatalf("读体失败后应按原锁时长重锁: locked=%v reason=%s left=%v", locked, reason, left)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// 探测链路 panic 时兜底结算: 锁重锁回未来且 probing 复位 (不会卡死在恢复态等人工解锁)。
+func TestRecoveryProbePanicSettles(t *testing.T) {
+	app, _, _ := recoverApp(t, http.StatusOK)
+	// 摘掉 transport, 让 RoundTrip 触发空指针 panic, 落在 runRecovery 的兜底里。
+	app.mu.Lock()
+	app.transport = nil
+	app.mu.Unlock()
+	app.addLock(app.cands["u1"], lockBreaker, 150*time.Millisecond, "")
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		locked, left, reason := app.cands["u1"].locked()
+		if locked && reason == lockBreaker && left > 0 && !probingOf(app.cands["u1"], lockBreaker) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("panic 兜底后应按原锁时长重锁: locked=%v reason=%s left=%v", locked, reason, left)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // --- 集成: 请求命中恢复态只踢探测, 本身按锁定进下一候选 ---
 
 func TestRequestHitsRecoveryKicksProbeButSkips(t *testing.T) {

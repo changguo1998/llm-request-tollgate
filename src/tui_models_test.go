@@ -231,6 +231,32 @@ func TestDrawModelsRouteCells(t *testing.T) {
 	}
 }
 
+// 模型表的锁格: 恢复探测中的锁 (LeftMs 为 0, Recover=true) 固定写 00:00,
+// 按锁种分色; 探测通过后该格才消失。
+func TestDrawModelsRouteCellsRecoverLock(t *testing.T) {
+	m := newTUIModel("cfg")
+	m.cols = 200
+	m.rateWin, m.window = time.Hour, 3*time.Hour
+	now := time.Now()
+	m.routes = map[string]*routeRow{
+		"a\x00ustc\x00m1": {Logical: "a", Upstream: "ustc", Model: "m1", Reqs: 1, Last: now},
+	}
+	m.pulse.Cands = []candView{{
+		ID: "ustc", LockRecover: true,
+		Groups: []candGroup{{Name: lockBreaker, Recover: true}},
+		Models: []candModelLock{{Model: "m1", Queue: 2, Recover: true, Why: "breaker"}},
+	}}
+	c := &tuiCanvas{cols: m.cols}
+	m.drawModelsBody(c)
+	raw := c.b.String()
+	if !strings.Contains(raw, tuiRed+"00:00"+tuiReset) {
+		t.Errorf("模型表的熔断锁恢复态应显示红色 00:00:\n%s", stripANSI(raw))
+	}
+	if !strings.Contains(raw, tuiRedBright+"00:00"+tuiReset) {
+		t.Errorf("上游表的恢复态锁格应显示浅红 00:00:\n%s", stripANSI(raw))
+	}
+}
+
 // 「最近」格: 组内最近一次完成的请求用的上游上绿; 进行中的请求不影响本表 (不改值不上绿)。
 func TestModelsLastCellHighlight(t *testing.T) {
 	now := time.Now()
@@ -295,6 +321,8 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 			Models: []candModelLock{{Model: "m1"}}},
 		{ID: "u2", InFlight: 1, SoftCap: 2, Probing: true,
 			Groups: []candGroup{{Name: lockLowPerf, LockMs: 120000}}},
+		{ID: "u3", LockRecover: true,
+			Groups: []candGroup{{Name: lockBreaker, Recover: true}}},
 	}
 	m.routes = map[string]*routeRow{
 		"a\x00u1\x00m1": {Logical: "a", Upstream: "u1", Model: "m1", Reqs: 1, Last: time.Now()},
@@ -303,7 +331,7 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	m.drawModelsBody(c)
 	out := stripANSI(c.b.String())
 	for _, want := range []string{"u1", "u2", "2/3", "1(+1)/2", "3/12s", "01:00", "30s", "02:00",
-		"供应商", "并发", "排队", "错误", lockQuota, lockRate, lockLowPerf} {
+		"供应商", "并发", "排队", "错误", lockQuota, lockRate, lockLowPerf, lockBreaker} {
 		if !strings.Contains(out, want) {
 			t.Errorf("上游表缺少 %q:\n%s", want, out)
 		}
@@ -312,39 +340,50 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	if !strings.Contains(c.b.String(), tuiYell+"(+1)"+tuiReset) {
 		t.Errorf("试探中的 (+1) 应标黄字:\n%q", c.b.String())
 	}
-	// 列并集按锁种固定顺序: quota / rate / lowperf; 每行都补齐到 4+3 格。
+	// 列并集按锁种固定顺序: quota / rate / breaker / lowperf; 每行都补齐到 4+4 格。
 	kinds := upstreamLockKinds(m.pulse.Cands)
-	if want := []string{lockQuota, lockRate, lockLowPerf}; len(kinds) != 3 ||
-		kinds[0] != want[0] || kinds[1] != want[1] || kinds[2] != want[2] {
+	if want := []string{lockQuota, lockRate, lockBreaker, lockLowPerf}; len(kinds) != 4 {
 		t.Fatalf("锁列应为 %v, 得到 %v", want, kinds)
 	}
 	row2 := m.upstreamRow(m.pulse.Cands[1], kinds)
 	if len(row2) != 4+len(kinds) {
 		t.Fatalf("u2 应有 %d 格, 得到 %d 格: %q", 4+len(kinds), len(row2), row2)
 	}
-	if row2[4] != "" || row2[5] != "" {
-		t.Errorf("u2 没有 quota / rate 锁, 这两格应为空: %q", row2)
+	if row2[4] != "" || row2[5] != "" || row2[6] != "" {
+		t.Errorf("u2 没有 quota / rate / breaker 锁, 这三格应为空: %q", row2)
 	}
-	if want := tuiYell + "02:00" + tuiReset; row2[6] != want {
-		t.Errorf("u2 的 lowperf 格应为 %q, 得到 %q", want, row2[6])
+	if want := tuiYell + "02:00" + tuiReset; row2[7] != want {
+		t.Errorf("u2 的 lowperf 格应为 %q, 得到 %q", want, row2[7])
+	}
+	// 恢复探测中的锁固定显示 00:00 (红色, 按锁种分色), 探测通过才消失。
+	row3 := m.upstreamRow(m.pulse.Cands[2], kinds)
+	if want := tuiRedBright + "00:00" + tuiReset; row3[6] != want {
+		t.Errorf("u3 的 breaker 恢复态应为 %q, 得到 %q", want, row3[6])
+	}
+	if row3[4] != "" || row3[5] != "" || row3[7] != "" {
+		t.Errorf("u3 没有 quota / rate / lowperf 锁, 这三格应为空: %q", row3)
 	}
 }
 
-// 锁格: 锁着写剩余时间 (低性能锁黄字, 其余锁种红字), 没锁留空。
+// 锁格: 锁着写剩余时间 (低性能锁黄字, 其余锁种红字), 恢复探测中固定写 00:00, 没锁留空。
 func TestLockCellKinds(t *testing.T) {
 	cases := []struct {
-		name string
-		kind string
-		ms   int64
-		want string
+		name    string
+		kind    string
+		ms      int64
+		recover bool
+		want    string
 	}{
-		{"没锁", lockQuota, 0, ""},
-		{"额度锁", lockQuota, 300000, tuiRedBright + "05:00" + tuiReset},
-		{"并发锁", lockConcurrency, 60000, tuiRedBright + "01:00" + tuiReset},
-		{"低性能锁", lockLowPerf, 600000, tuiYell + "10:00" + tuiReset},
+		{"没锁", lockQuota, 0, false, ""},
+		{"额度锁", lockQuota, 300000, false, tuiRedBright + "05:00" + tuiReset},
+		{"并发锁", lockConcurrency, 60000, false, tuiRedBright + "01:00" + tuiReset},
+		{"低性能锁", lockLowPerf, 600000, false, tuiYell + "10:00" + tuiReset},
+		{"恢复探测中", lockQuota, 0, true, tuiRedBright + "00:00" + tuiReset},
+		{"低性能恢复探测中", lockLowPerf, 0, true, tuiYell + "00:00" + tuiReset},
+		{"有剩余时按剩余显示", lockQuota, 300000, true, tuiRedBright + "05:00" + tuiReset},
 	}
 	for _, c := range cases {
-		if got := lockCell(c.kind, c.ms); got != c.want {
+		if got := lockCell(c.kind, c.ms, c.recover); got != c.want {
 			t.Errorf("%s: 期望 %q, 得到 %q", c.name, c.want, got)
 		}
 	}

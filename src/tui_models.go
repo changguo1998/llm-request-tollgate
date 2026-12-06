@@ -35,15 +35,20 @@ func upstreamLockKinds(cands []candView) []string {
 }
 
 // lockCell 画一格锁状态 (§6 第 5 行): 锁着 = 剩余时间 (低性能锁黄字, 其余锁种红字),
+// 恢复探测中 = 固定 00:00 (锁已到期但探测未结束, 仍然挡路; 探测通过/重锁后才变),
 // 没锁 = 空串 —— 列标题写着锁种, 这一格只在真锁着的时候有内容。
-func lockCell(kind string, lockMs int64) string {
-	if lockMs <= 0 {
-		return ""
-	}
+func lockCell(kind string, lockMs int64, recover bool) string {
+	color := tuiRedBright
 	if kind == lockLowPerf {
-		return colorDur(lockMs, tuiYell)
+		color = tuiYell
 	}
-	return colorDur(lockMs, tuiRedBright)
+	if lockMs > 0 {
+		return color + durStr(time.Duration(lockMs)*time.Millisecond) + tuiReset
+	}
+	if recover {
+		return color + "00:00" + tuiReset
+	}
+	return ""
 }
 
 // drawModelsBody 把模型视角的两张表画在第 1 页最上面, 与下面的请求表一起滚动: 先上游
@@ -133,12 +138,14 @@ func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
 		queue += "/" + durStr(time.Duration(cand.NextMs)*time.Millisecond)
 	}
 	left := make(map[string]int64, len(cand.Groups))
+	recover := make(map[string]bool, len(cand.Groups))
 	for _, g := range cand.Groups {
 		left[g.Name] = g.LockMs
+		recover[g.Name] = g.Recover
 	}
 	row := []string{m.schedName(cand), conc, queue, colorCount(cand.ErrStrk)}
 	for _, k := range kinds {
-		row = append(row, lockCell(k, left[k]))
+		row = append(row, lockCell(k, left[k], recover[k]))
 	}
 	return row
 }
@@ -229,6 +236,9 @@ func (m *tuiModel) modelRouteLines(rows []*modelRow) []modelLine {
 			lockColor = tuiYell
 		}
 		lock := colorDur(r.LockMs, lockColor)
+		if r.LockMs <= 0 && r.LockRecover {
+			lock = lockColor + "00:00" + tuiReset
+		}
 		// 粘性偏好标记: 该逻辑名当前粘性选中的候选在 上游/模型 前标 *。标记位固定
 		// 2 格, 作行前缀不进列宽: 非偏好行 2 空格, 偏好行 空格+*, 上游名与列名行
 		// 标题文字同列 (这 2 格恰是表体相对逻辑名的悬挂 modelHang)。
@@ -606,13 +616,15 @@ type modelRow struct {
 	Queue, Fails     int
 	PausedMs, LockMs int64
 	LockWhy          string // 模型锁原因 (breaker / lowperf): 倒计时按它分色
-	Reqs             int
-	Errs             int
-	Fallbacks        int
-	Total, Cached    int
-	TtfbPts          []ttfbPoint // 窗口内各请求的首字节时延样本 (平均/谷值用)
-	PerfPts          []perfPoint // 窗口内各请求的性能样本 (r* 算术平均用)
-	Last             time.Time
+	// LockRecover 表示锁已到期待恢复探测 (LockMs 为 0): 界面固定显示 00:00。
+	LockRecover   bool
+	Reqs          int
+	Errs          int
+	Fallbacks     int
+	Total, Cached int
+	TtfbPts       []ttfbPoint // 窗口内各请求的首字节时延样本 (平均/谷值用)
+	PerfPts       []perfPoint // 窗口内各请求的性能样本 (r* 算术平均用)
+	Last          time.Time
 	// forced 表示这行是「最近用过的逻辑名的配置候选」强制带进来的: 全 0 / - 也显示,
 	// 让从没进过队列的 上游/模型 也能被光标选中 (置粘性偏好) 与标记。
 	forced bool
@@ -795,7 +807,7 @@ func (m *tuiModel) mergeCandRows(by modelRowIndex, owners map[string][]string) {
 // applyCandState 把一条模型锁状态写进聚合行。
 func applyCandState(r *modelRow, md candModelLock) {
 	r.Queue, r.Fails, r.PausedMs, r.LockMs = md.Queue, md.Fails, md.PausedMs, md.LeftMs
-	r.LockWhy = md.Why
+	r.LockWhy, r.LockRecover = md.Why, md.Recover
 	if md.Display != "" {
 		r.display = md.Display
 	}

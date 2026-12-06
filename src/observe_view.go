@@ -83,6 +83,7 @@ func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, no
 		v.NextMs = msCeil(left)
 	}
 	lockLeft := map[string]int64{}
+	lockRecover := map[string]bool{}
 	models := make([]candModelLock, 0, len(cands))
 	for _, c := range cands {
 		up := ups[c.id]
@@ -115,6 +116,7 @@ func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, no
 		}
 		var longest int64
 		var longestWhy string
+		var recoverWhy string
 		// 候选与调度单元共用一把互斥量, 这里已经在 s.mu 内, 直接读锁表 (不再调会加锁的辅助)。
 		for _, kind := range lockKinds {
 			l, ok := c.locks[kind]
@@ -122,8 +124,16 @@ func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, no
 				continue
 			}
 			left := l.lockedLeft(now).Milliseconds()
+			// 到期待恢复探测 (恢复态或开着探测却还没到期锁定): 剩余固定按 00:00 显示。
+			recovering := left <= 0
 			if left > lockLeft[kind] {
 				lockLeft[kind] = left
+			}
+			if recovering {
+				lockRecover[kind] = true
+				if recoverWhy == "" {
+					recoverWhy = kind
+				}
 			}
 			if left > longest {
 				longest, longestWhy = left, kind
@@ -135,17 +145,39 @@ func (s *sched) view(cands []*cand, ups map[string]*UpstreamCfg, cfg *Config, no
 		if longest > row.LeftMs {
 			row.LeftMs, row.Why = longest, longestWhy
 		}
+		// 没有活跃剩余时间但锁仍在挡路 = 恢复探测中: 记恢复态, 界面显示 00:00。
+		if row.LeftMs <= 0 && recoverWhy != "" {
+			row.Recover, row.Why = true, recoverWhy
+		}
 		models = append(models, row)
 	}
-	names := make([]string, 0, len(lockLeft))
+	seen := map[string]bool{}
+	names := make([]string, 0, len(lockLeft)+len(lockRecover))
 	for kind := range lockLeft {
-		names = append(names, kind)
+		if !seen[kind] {
+			seen[kind] = true
+			names = append(names, kind)
+		}
+	}
+	for kind := range lockRecover {
+		if !seen[kind] {
+			seen[kind] = true
+			names = append(names, kind)
+		}
 	}
 	sort.Strings(names)
 	for _, kind := range names {
-		v.Groups = append(v.Groups, candGroup{Name: kind, LockMs: lockLeft[kind]})
+		rec := lockRecover[kind]
+		// 有活跃剩余时间就按剩余时间显示; 只剩恢复态时 LockMs 为 0, Recover 让界面写 00:00。
+		v.Groups = append(v.Groups, candGroup{Name: kind, LockMs: lockLeft[kind], Recover: rec && lockLeft[kind] <= 0})
 		if lockLeft[kind] > v.LockMs {
 			v.LockMs, v.LockWhy = lockLeft[kind], kind
+		}
+		if rec && lockLeft[kind] <= 0 {
+			v.LockRecover = true
+			if v.LockWhy == "" {
+				v.LockWhy = kind
+			}
 		}
 	}
 	sort.Slice(models, func(i, j int) bool { return models[i].Model < models[j].Model })
@@ -245,9 +277,10 @@ func (a *App) startPulseLoop(path string) {
 				}
 			}
 			// 锁/退避到期是"没有请求也可能发生"的状态变化, 只能靠轮询发现。
-			// seen 里存的是"上一拍是否处于锁/退避中", 从有到无=恢复。
+			// seen 里存的是"上一拍是否处于锁/退避中", 从有到无=恢复。恢复探测中的锁
+			// (LockRecover) 仍算"忙", 探测通过或重锁后才算真的从有到无。
 			for _, c := range p.Cands {
-				busy := c.LockMs > 0 || c.PausedMs > 0
+				busy := c.LockMs > 0 || c.LockRecover || c.PausedMs > 0
 				if prev, ok := seen[c.ID]; ok && prev && !busy {
 					a.evAdd("unlock", "", c.ID, "", "unlock")
 				}

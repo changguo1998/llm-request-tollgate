@@ -6,8 +6,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
+	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -62,16 +65,30 @@ func (a *App) kickRecovery(c *cand) {
 
 // runRecovery 发一笔探测并结算: 通过解锁, 失败重锁并重挂下一次。后台 goroutine 执行,
 // 不阻塞请求与定时器。
+//   - 探测整体时限复用 response_header_sec (建连 + 等头 + 读体全程), 超时按失败重锁;
+//   - 读体失败 (超时 / 截断 / 连接断) 同按失败处理, 200 头 + 半截体不算「可达」;
+//   - 任何 panic 都兜底结算成失败 (重锁 + 复位 probing), 不让锁停在恢复态等不到下一次探测。
 func (a *App) runRecovery(c *cand, t recoverRef) {
 	g := a.gateSnap()
+	// settled 标记本笔探测是否已结算; panic 兜底据此避免重复结算。
+	settled := false
+	defer func() {
+		if r := recover(); r != nil && !settled {
+			// 兜底结算自身再 panic 也不再往上冒 (goroutine 里没人接)。
+			defer func() { _ = recover() }()
+			a.probeFail(c, t, g, c.primaryModel(), "panic")
+		}
+	}()
 
 	a.mu.RLock()
 	enabled := a.cfg != nil && a.cfg.probeEnabled()
 	up := a.upstreams[c.id]
+	timeout := probeTimeout(a.cfg)
 	a.mu.RUnlock()
 	// 恢复已关掉 / 候选没了 / 探不到真实模型: 按通过兜底直接解锁, 不拖成无限锁。
 	if !enabled || up == nil || up.ModelName == "" {
 		a.settleAndFollow(c, t, true, g)
+		settled = true
 		return
 	}
 	modelID := up.ModelName
@@ -81,27 +98,67 @@ func (a *App) runRecovery(c *cand, t recoverRef) {
 	// 锁记录没带路径的 (旧锁 / 单元测试) 兜底 chat/completions。
 	upPath, bodyTmpl := probeTarget(t.path)
 	body := []byte(strings.ReplaceAll(bodyTmpl, "{model}", modelID))
-	req, err := probeRequest(up, upPath, body)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	req, err := probeRequest(ctx, up, upPath, body)
 	if err != nil {
 		// 构造失败极罕见: 按失败重锁重挂, 下次再探。
 		a.probeFail(c, t, g, modelID, "request")
+		settled = true
 		return
 	}
 
 	sentAt := time.Now()
 	resp, err := a.transport.RoundTrip(req)
 	if err != nil {
-		a.probeFail(c, t, g, modelID, "transport")
+		a.probeFail(c, t, g, modelID, probeErrWhy(err))
+		settled = true
 		return
 	}
 	ttfb := time.Since(sentAt)
-	io.Copy(io.Discard, resp.Body)
+	// 读体失败 (超时 / 截断 / 连接断) 也算探测失败: 200 头 + 半截体不能当「可达」。
+	if _, cerr := io.Copy(io.Discard, resp.Body); cerr != nil {
+		resp.Body.Close()
+		why := "body"
+		if ctx.Err() != nil {
+			why = "timeout"
+		}
+		a.probeFail(c, t, g, modelID, why)
+		settled = true
+		return
+	}
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		a.probeFail(c, t, g, modelID, "http "+strconv.Itoa(resp.StatusCode))
+		settled = true
 		return
 	}
 	a.probeResult(c, t, g, modelID, ttfb)
+	settled = true
+}
+
+// probeTimeout 是探测请求的整体时限: 复用 response_header_sec (与正式请求等响应头同一档
+// 预算), 覆盖建连 + 等头 + 读体全程; 配置异常 (<=0) 时兜底 120s。
+func probeTimeout(c *Config) time.Duration {
+	const fallback = 120 * time.Second
+	if c == nil {
+		return fallback
+	}
+	if ms := c.timeouts().ResponseHeaderMs; ms > 0 {
+		return time.Duration(ms) * time.Millisecond
+	}
+	return fallback
+}
+
+// probeErrWhy 是探测出站错误的细分原因词: 超时 (context 死线 / 网络超时) 记 timeout,
+// 其余传输层失败记 transport。
+func probeErrWhy(err error) string {
+	var ne net.Error
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, os.ErrDeadlineExceeded) ||
+		(errors.As(err, &ne) && ne.Timeout()) {
+		return "timeout"
+	}
+	return "transport"
 }
 
 // settleAndFollow 结算一笔恢复探测, 并让同组的其它成员跟随结果: 通过则一起解锁, 失败
@@ -144,9 +201,9 @@ func (a *App) probeResult(c *cand, t recoverRef, g GateCfg, modelID string, ttfb
 	a.evAdd("probe", "", c.id, modelID, "probe"+stageSep+"ok")
 }
 
-// probeRequest 构造恢复探测的出站请求 (与普通转发同一套认证头)。
-func probeRequest(up *UpstreamCfg, upPath string, body []byte) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost,
+// probeRequest 构造恢复探测的出站请求 (与普通转发同一套认证头); ctx 带整体时限。
+func probeRequest(ctx context.Context, up *UpstreamCfg, upPath string, body []byte) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		up.BaseURL+upPath, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
