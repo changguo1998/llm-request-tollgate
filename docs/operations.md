@@ -259,17 +259,18 @@ python3 scripts/upsert_tollgate_provider.example.py
 ### 6.3 在第 1 页解锁、重置并发上限与改粘性偏好
 
 锁与粘性都是运行状态, 在第 1 页 (active) 操作: 上方两张表带行光标, `h` / `j` / `k` / `l`
-移动 (上游表每个 `(provider, key)` 一行, 在供应商名与各锁种锁列之间走, 中间三列并发 /
+移动 (上游表每个 `(provider, key)` 一行, 在供应商名与各上游粒度锁种锁列之间走, 中间三列并发 /
 排队 / 错误不可选; 模型表一行一格), 光标格反显; 单独按 `Esc` 清掉光标 (两张表全都不
 选中), 再按 `j` / `k` 重新选起 (j 第一行, k 最后一行).
 
 - 上游表首列是 `provider-1(key-1)` 显示名 (该供应商只有一把 api_key 时只写供应商名),
   并发列写在飞数与已探测出的上限 (`N[(+1)]/cap`, 如 `2/3`、`10(+1)/10`; `N` 是当前并发
   的在飞数, 有一笔试探不占槽位时标黄 `(+1)`, `/cap` 是运行时探到的上限, 不写声明值);
-  锁列按锁种展开
-  (quota / rate / concurrency / breaker / backoff / lowperf 里此刻有锁的那几种各占一列,
-  列标题写锁种), 格内是剩余时间 (低性能锁黄字, 其余锁种红字), 组锁在被罩住的每一行都
-  显示. 锁已到期但恢复探测还没结束 («恢复中», 仍按锁定挡路) 时, 该格一直显示 `00:00`
+  锁列只铺上游粒度锁种
+  (quota / rate / concurrency / backoff 里此刻有锁的那几种各占一列, 列标题写锁种),
+  格内是剩余时间 (一律红字), 组锁在被罩住的每一行都显示. 熔断与低性能锁按候选
+  (`upstreams` 键) 记账, 只画在模型表的锁列 (锁中按原因分红 / 黄), 不在上游表铺列.
+  锁已到期但恢复探测还没结束 («恢复中», 仍按锁定挡路) 时, 该格一直显示 `00:00`
   (同锁种颜色), 探测通过才消失; 探测失败重锁后恢复成新的倒计时. 模型表的锁列同口径.
 - 模型表第一行是逻辑名标题 (带粘性偏好剩余倒计时 mm:ss), 下面每行是
   `provider-1(key-1)/model-name-1`, 只列最近用过的逻辑名; 组内行序即 `groups` 里的候选链
@@ -348,8 +349,8 @@ python3 scripts/upsert_tollgate_provider.example.py
 | 服务起不来 / 崩了重启 | `./deploy/tollgate.sh status`; systemctl 失败原因看 `journalctl --user -u tollgate.service -e` |
 | 提示缺二进制 / 缺配置 | install 会检查; 先 `make build` 与备好 `config.local.json` |
 | 密钥没加载 (401) | `./deploy/tollgate.sh logs` 看 `Loaded xxx.ai`; `-check` 验证 `api_keys[].env` |
-| 一片 429 | 先分 `gate` 字段 (见 [api.md](api.md) §5.2): `locked` 是候选全在锁里, 看 `var/gate-state-2.json` 的 `locks` (锁种 / 成员 / 到几点 / 原因; 额度与频率锁的到期时间可能来自上游响应里的重置时间), 或第 1 页各锁种的锁列; `sem_timeout` / `queue_timeout` 是并发 / 排队不够, 调 `api_keys[].concurrency` / `rpm_limit` 与顶层 `sem_wait_sec` / `queue_wait_sec` |
-| 某模型持续 429 / 慢 | 锁默认落在单条候选 (`upstreams` 键), 只有 `locks` 里配了组才连带整组; 换别的候选或等锁到期, 看第 1 页锁列与 `/state` 的 `cands[].groups` / `cands[].models` |
+| 一片 429 | 先分 `gate` 字段 (见 [api.md](api.md) §5.2): `locked` 是候选全在锁里, 看 `var/gate-state-2.json` 的 `locks` (锁种 / 成员 / 到几点 / 原因; 额度与频率锁的到期时间可能来自上游响应里的重置时间), 或第 1 页的锁列 (额度 / 频率 / 并发 / 退避 在上游表, 熔断 / 低性能 在模型表); `sem_timeout` / `queue_timeout` 是并发 / 排队不够, 调 `api_keys[].concurrency` / `rpm_limit` 与顶层 `sem_wait_sec` / `queue_wait_sec` |
+| 某模型持续 429 / 慢 | 锁默认落在单条候选 (`upstreams` 键), 只有 `locks` 里配了组才连带整组; 换别的候选或等锁到期, 看第 1 页上游表 (额度 / 频率 / 并发 / 退避) 与模型表 (熔断 / 低性能) 的锁列以及 `/state` 的 `cands[].groups` / `cands[].models` |
 | 锁不放开 / 上限要回收 | `curl -s -X POST '127.0.0.1:8787/unlock?upstream=u111'` 清该候选的锁 (再加 `model=` 只清该模型的候选, 加 `kind=quota` 只清某个锁种); `curl -s -X POST '127.0.0.1:8787/cap/reset?provider=p1&key=k1'` 把该调度单元的并发上限重置回声明值 |
 | hup 后不生效 | 确认改的是五张实体表 / `groups` / `locks` / 顶层扁平参数; 只有 `listen` / `log_path` 要重启 |
 | 上游报错种类怪 | `unclassified upstream error` 会打进服务日志, 按 docs/providers-api.md 补 `providers[].error` 规则后 hup |

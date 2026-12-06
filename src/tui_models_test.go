@@ -232,7 +232,8 @@ func TestDrawModelsRouteCells(t *testing.T) {
 }
 
 // 模型表的锁格: 恢复探测中的锁 (LeftMs 为 0, Recover=true) 固定写 00:00,
-// 按锁种分色; 探测通过后该格才消失。
+// 按原因分色; 探测通过后该格才消失。上游表只铺上游粒度锁种, 同一份数据里的熔断锁
+// 不在上游表留列。
 func TestDrawModelsRouteCellsRecoverLock(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.cols = 200
@@ -243,7 +244,7 @@ func TestDrawModelsRouteCellsRecoverLock(t *testing.T) {
 	}
 	m.pulse.Cands = []candView{{
 		ID: "ustc", LockRecover: true,
-		Groups: []candGroup{{Name: lockBreaker, Recover: true}},
+		Groups: []candGroup{{Name: lockQuota, Recover: true}},
 		Models: []candModelLock{{Model: "m1", Queue: 2, Recover: true, Why: "breaker"}},
 	}}
 	c := &tuiCanvas{cols: m.cols}
@@ -253,7 +254,10 @@ func TestDrawModelsRouteCellsRecoverLock(t *testing.T) {
 		t.Errorf("模型表的熔断锁恢复态应显示红色 00:00:\n%s", stripANSI(raw))
 	}
 	if !strings.Contains(raw, tuiRedBright+"00:00"+tuiReset) {
-		t.Errorf("上游表的恢复态锁格应显示浅红 00:00:\n%s", stripANSI(raw))
+		t.Errorf("上游表的额度锁恢复态应显示浅红 00:00:\n%s", stripANSI(raw))
+	}
+	if !strings.Contains(stripANSI(raw), lockQuota) || strings.Contains(stripANSI(raw), lockBreaker) {
+		t.Errorf("上游表应只有 quota 锁列, 不该有 breaker 列:\n%s", stripANSI(raw))
 	}
 }
 
@@ -310,8 +314,9 @@ func TestModelsLastCellHighlight(t *testing.T) {
 	}
 }
 
-// 第 1 页上游表: 锁列取各行锁着的锁种并集, 同一锁种在所有行占同一列, 没锁的格留空;
-// 队列后面跟下一个发车时刻; 并发列写在飞数与已探测出的上限, 试探中的那笔标黄字 (+1)。
+// 第 1 页上游表: 锁列取各行锁着的上游粒度锁种并集 (熔断 / 低性能按候选记账, 不在这里
+// 铺列), 同一锁种在所有行占同一列, 没锁的格留空; 队列后面跟下一个发车时刻; 并发列写
+// 在飞数与已探测出的上限, 试探中的那笔标黄字 (+1)。
 func TestDrawModelsUpstreamTable(t *testing.T) {
 	m := newTUIModel("cfg")
 	m.cols = 200
@@ -330,60 +335,64 @@ func TestDrawModelsUpstreamTable(t *testing.T) {
 	c := &tuiCanvas{cols: m.cols}
 	m.drawModelsBody(c)
 	out := stripANSI(c.b.String())
-	for _, want := range []string{"u1", "u2", "2/3", "1(+1)/2", "3/12s", "01:00", "30s", "02:00",
-		"供应商", "并发", "排队", "错误", lockQuota, lockRate, lockLowPerf, lockBreaker} {
+	for _, want := range []string{"u1", "u2", "2/3", "1(+1)/2", "3/12s", "01:00", "30s",
+		"供应商", "并发", "排队", "错误", lockQuota, lockRate} {
 		if !strings.Contains(out, want) {
 			t.Errorf("上游表缺少 %q:\n%s", want, out)
 		}
+	}
+	// 熔断 / 低性能锁只在模型表那一列: 上游表既不给它们列, 也不写它们的锁格。
+	if strings.Contains(out, lockLowPerf) || strings.Contains(out, lockBreaker) {
+		t.Errorf("上游表不该铺熔断 / 低性能锁列:\n%s", out)
 	}
 	// 试探标记用黄字: 不占槽位的那一笔单独标出来。
 	if !strings.Contains(c.b.String(), tuiYell+"(+1)"+tuiReset) {
 		t.Errorf("试探中的 (+1) 应标黄字:\n%q", c.b.String())
 	}
-	// 列并集按锁种固定顺序: quota / rate / breaker / lowperf; 每行都补齐到 4+4 格。
+	// 列并集按锁种固定顺序: quota / rate; 每行都补齐到 4+2 格。
 	kinds := upstreamLockKinds(m.pulse.Cands)
-	if want := []string{lockQuota, lockRate, lockBreaker, lockLowPerf}; len(kinds) != 4 {
+	if want := []string{lockQuota, lockRate}; strings.Join(kinds, ",") != strings.Join(want, ",") {
 		t.Fatalf("锁列应为 %v, 得到 %v", want, kinds)
 	}
 	row2 := m.upstreamRow(m.pulse.Cands[1], kinds)
 	if len(row2) != 4+len(kinds) {
 		t.Fatalf("u2 应有 %d 格, 得到 %d 格: %q", 4+len(kinds), len(row2), row2)
 	}
-	if row2[4] != "" || row2[5] != "" || row2[6] != "" {
-		t.Errorf("u2 没有 quota / rate / breaker 锁, 这三格应为空: %q", row2)
+	if row2[4] != "" || row2[5] != "" {
+		t.Errorf("u2 没有 quota / rate 锁 (只有低性能锁), 这两格应为空: %q", row2)
 	}
-	if want := tuiYell + "02:00" + tuiReset; row2[7] != want {
-		t.Errorf("u2 的 lowperf 格应为 %q, 得到 %q", want, row2[7])
+	row1 := m.upstreamRow(m.pulse.Cands[0], kinds)
+	if want := tuiRedBright + "01:00" + tuiReset; row1[4] != want {
+		t.Errorf("u1 的 quota 格应为 %q, 得到 %q", want, row1[4])
 	}
-	// 恢复探测中的锁固定显示 00:00 (红色, 按锁种分色), 探测通过才消失。
+	// 只有熔断锁的行在上游表没有任何锁格 (恢复态也不写 00:00)。
 	row3 := m.upstreamRow(m.pulse.Cands[2], kinds)
-	if want := tuiRedBright + "00:00" + tuiReset; row3[6] != want {
-		t.Errorf("u3 的 breaker 恢复态应为 %q, 得到 %q", want, row3[6])
+	if len(row3) != 4+len(kinds) {
+		t.Fatalf("u3 应有 %d 格, 得到 %d 格: %q", 4+len(kinds), len(row3), row3)
 	}
-	if row3[4] != "" || row3[5] != "" || row3[7] != "" {
-		t.Errorf("u3 没有 quota / rate / lowperf 锁, 这三格应为空: %q", row3)
+	for i := 4; i < len(row3); i++ {
+		if row3[i] != "" {
+			t.Errorf("u3 只有熔断锁, 上游表第 %d 格应为空: %q", i, row3)
+		}
 	}
 }
 
-// 锁格: 锁着写剩余时间 (低性能锁黄字, 其余锁种红字), 恢复探测中固定写 00:00, 没锁留空。
-func TestLockCellKinds(t *testing.T) {
+// 锁格: 锁着写剩余时间, 恢复探测中固定写 00:00, 没锁留空; 上游粒度锁种一律亮红。
+func TestLockCell(t *testing.T) {
 	cases := []struct {
 		name    string
-		kind    string
 		ms      int64
 		recover bool
 		want    string
 	}{
-		{"没锁", lockQuota, 0, false, ""},
-		{"额度锁", lockQuota, 300000, false, tuiRedBright + "05:00" + tuiReset},
-		{"并发锁", lockConcurrency, 60000, false, tuiRedBright + "01:00" + tuiReset},
-		{"低性能锁", lockLowPerf, 600000, false, tuiYell + "10:00" + tuiReset},
-		{"恢复探测中", lockQuota, 0, true, tuiRedBright + "00:00" + tuiReset},
-		{"低性能恢复探测中", lockLowPerf, 0, true, tuiYell + "00:00" + tuiReset},
-		{"有剩余时按剩余显示", lockQuota, 300000, true, tuiRedBright + "05:00" + tuiReset},
+		{"没锁", 0, false, ""},
+		{"额度锁", 300000, false, tuiRedBright + "05:00" + tuiReset},
+		{"并发锁", 60000, false, tuiRedBright + "01:00" + tuiReset},
+		{"恢复探测中", 0, true, tuiRedBright + "00:00" + tuiReset},
+		{"有剩余时按剩余显示", 300000, true, tuiRedBright + "05:00" + tuiReset},
 	}
 	for _, c := range cases {
-		if got := lockCell(c.kind, c.ms, c.recover); got != c.want {
+		if got := lockCell(c.ms, c.recover); got != c.want {
 			t.Errorf("%s: 期望 %q, 得到 %q", c.name, c.want, got)
 		}
 	}

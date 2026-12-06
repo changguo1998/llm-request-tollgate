@@ -952,7 +952,6 @@ func TestColorStandard(t *testing.T) {
 	raw := m.draw()
 	for _, want := range []string{
 		tuiRedBright + "10:00" + tuiReset, // 额度锁 (红)
-		tuiYell + "02:00" + tuiReset,      // 低性能锁 (黄)
 		tuiYell + "8s" + tuiReset,         // 退避
 		tuiRed + "05:00" + tuiReset,       // 熔断锁 (红)
 		tuiYell + "05:00" + tuiReset,      // 低性能锁 (黄)
@@ -960,6 +959,10 @@ func TestColorStandard(t *testing.T) {
 		if !strings.Contains(raw, want) {
 			t.Errorf("缺少按标准上色的单元格 %q", want)
 		}
+	}
+	// 熔断 / 低性能锁按候选记账, 不铺进上游表: 观测面里那把 02:00 的低性能锁不该画出来。
+	if strings.Contains(raw, tuiYell+"02:00"+tuiReset) {
+		t.Errorf("低性能锁不该进上游表锁列: %q", tuiYell+"02:00"+tuiReset)
 	}
 	// 并发列写在飞数与已探测出的上限 (在飞 0), 试探中的那笔标黄字 (+1)。
 	if !strings.Contains(raw, tuiYell+"(+1)"+tuiReset) {

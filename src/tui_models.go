@@ -16,13 +16,26 @@ func (m *tuiModel) sortedCands() []candView {
 	return append([]candView(nil), m.pulse.Cands...)
 }
 
-// upstreamLockKinds 收集上游表要铺开的锁列: 取各行锁着的锁种并集, 按锁种固定顺序排,
-// 同一锁种在所有行占同一列 (只有打通了锁的行才给它一列, 没有锁时上游表就是四列)。
+// upstreamLockKind 判断某种锁要不要在上游表里铺成列: 只看上游粒度 (调度单元 provider /
+// key 级) 的锁 —— 额度 / 频率 / 并发 / 退避 锁在调度单元上 (额度与频率可经 locks 组放大);
+// 熔断与低性能锁按候选 (上游/模型) 记账, 只画在模型表的那一列, 上游表不重复铺。
+func upstreamLockKind(kind string) bool {
+	switch kind {
+	case lockBreaker, lockLowPerf:
+		return false
+	}
+	return true
+}
+
+// upstreamLockKinds 收集上游表要铺开的锁列: 取各行锁着的上游粒度锁种并集, 按锁种固定
+// 顺序排, 同一锁种在所有行占同一列 (只有打通了锁的行才给它一列, 没有锁时上游表就是四列)。
 func upstreamLockKinds(cands []candView) []string {
 	seen := map[string]bool{}
 	for _, c := range cands {
 		for _, g := range c.Groups {
-			seen[g.Name] = true
+			if upstreamLockKind(g.Name) {
+				seen[g.Name] = true
+			}
 		}
 	}
 	kinds := make([]string, 0, len(seen))
@@ -34,26 +47,23 @@ func upstreamLockKinds(cands []candView) []string {
 	return kinds
 }
 
-// lockCell 画一格锁状态 (§6 第 5 行): 锁着 = 剩余时间 (低性能锁黄字, 其余锁种红字),
-// 恢复探测中 = 固定 00:00 (锁已到期但探测未结束, 仍然挡路; 探测通过/重锁后才变),
-// 没锁 = 空串 —— 列标题写着锁种, 这一格只在真锁着的时候有内容。
-func lockCell(kind string, lockMs int64, recover bool) string {
-	color := tuiRedBright
-	if kind == lockLowPerf {
-		color = tuiYell
-	}
+// lockCell 画上游表的一格锁状态 (§6 第 5 行): 锁着 = 剩余时间, 恢复探测中 = 固定 00:00
+// (锁已到期但探测未结束, 仍然挡路; 探测通过/重锁后才变), 没锁 = 空串 —— 列标题写着
+// 锁种, 这一格只在真锁着的时候有内容。上游粒度锁种一律亮红; 按候选记账的熔断与低性能
+// 锁不在这里 (模型表那列按原因分红/黄)。
+func lockCell(lockMs int64, recover bool) string {
 	if lockMs > 0 {
-		return color + durStr(time.Duration(lockMs)*time.Millisecond) + tuiReset
+		return tuiRedBright + durStr(time.Duration(lockMs)*time.Millisecond) + tuiReset
 	}
 	if recover {
-		return color + "00:00" + tuiReset
+		return tuiRedBright + "00:00" + tuiReset
 	}
 	return ""
 }
 
 // drawModelsBody 把模型视角的两张表画在第 1 页最上面, 与下面的请求表一起滚动: 先上游
-// 状态 (并发 / 排队 / 错误 / 各锁种剩余时间), 再列 上游/模型 的队列与路由聚合。两张表
-// 不画标题 (列名行保留), 表与表之间空一行; 上游表只出现实际上游, 模型表在逻辑名
+// 状态 (并发 / 排队 / 错误 / 各上游粒度锁种剩余时间), 再列 上游/模型 的队列与路由聚合。
+// 两张表不画标题 (列名行保留), 表与表之间空一行; 上游表只出现实际上游, 模型表在逻辑名
 // 最近用过时把它名下配置的全部候选都铺开 (未用行全 0 / - 也占位); 第二张
 // 表每个逻辑名先来一行标题 (逻辑名 + 粘性倒计时), 只列最近用过的逻辑名。返回光标所在的
 // 显示行 (从内容区第一行算起, -1 = 没有光标)。
@@ -73,9 +83,9 @@ func (m *tuiModel) drawModelsBody(full *tuiCanvas) int {
 	return line
 }
 
-// drawUpstreamTable 画第 1 张表: 上游状态 (并发 / 排队 / 错误 / 各锁种)。锁列取所有行
-// 锁着的锁种并集, 同一锁种在所有行占同一列。光标格反显, 返回它的显示行 (本表在画布里
-// 的绝对行号, -1 = 光标不在这张表)。
+// drawUpstreamTable 画第 1 张表: 上游状态 (并发 / 排队 / 错误 / 各上游粒度锁种)。锁列取
+// 所有行锁着的上游粒度锁种并集, 同一锁种在所有行占同一列。光标格反显, 返回它的显示行
+// (本表在画布里的绝对行号, -1 = 光标不在这张表)。
 func (m *tuiModel) drawUpstreamTable(c *tuiCanvas, cands []candView, cur flowCursor, has bool) int {
 	kinds := upstreamLockKinds(cands)
 	rows := make([][]string, 0, len(cands))
@@ -123,7 +133,8 @@ func markCell(row []string, i int) []string {
 }
 
 // upstreamRow 拼上游表的一行: 上游名 (§6 显示名, 不是表键) / 在飞数与当前上限 /
-// 排队 (带下一个发车时刻) / 错误 / 各锁种的剩余时间; 没锁的锁种格留空, 各行列数一致。
+// 排队 (带下一个发车时刻) / 错误 / 各上游粒度锁种的剩余时间; 没锁的锁种格留空,
+// 各行列数一致。
 func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
 	// 并发列写 在飞数/已探测出的上限 (§6 第 2 行): 当前并发始终显示, 超发试探那笔
 	// 不占槽位, 单独标黄字 (+1); 配置声明的 concurrency 只在第 3 页的设置页看。
@@ -145,7 +156,7 @@ func (m *tuiModel) upstreamRow(cand candView, kinds []string) []string {
 	}
 	row := []string{m.schedName(cand), conc, queue, colorCount(cand.ErrStrk)}
 	for _, k := range kinds {
-		row = append(row, lockCell(k, left[k], recover[k]))
+		row = append(row, lockCell(left[k], recover[k]))
 	}
 	return row
 }
@@ -178,7 +189,7 @@ func (m *tuiModel) schedName(cand candView) string {
 }
 
 // upstreamCols 是上游表的列: 前 4 列固定 (上游名 / 并发 / 排队 / 错误), 后面每个在锁的
-// 锁种各占一列, 列标题写锁种 (§6 第 5 行)。
+// 上游粒度锁种各占一列, 列标题写锁种 (§6 第 5 行)。
 func upstreamCols(kinds []string) []tuiCol {
 	cols := []tuiCol{
 		{"供应商", tuiWidth("供应商"), true, false, 4},
