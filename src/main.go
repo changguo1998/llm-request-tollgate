@@ -225,6 +225,7 @@ func serveProxy(cfgPath string) {
 		log.Fatalf("init: %v", err)
 	}
 	app.startPerfRecompute() // 速度参考参数每小时重算 (驻内存)
+	app.startProbePoller()   // 锁恢复探测的轮询 (到期且没在探测就发一笔)
 	go func() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGHUP)

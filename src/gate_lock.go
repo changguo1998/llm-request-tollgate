@@ -14,19 +14,22 @@ import (
 // lockState 是一条锁记录: 到期时间戳 + 锁种 + 恢复探测的瞬态。
 // recover = 锁已到期, 进入恢复探测 (仍视为锁定, 直到探测通过才解锁);
 // probing = 正有一笔探测在飞 (同一目标同时只允许一笔, 不落盘);
+// nextProbeAt = 上一次探测失败后最早再探的时刻 (不落盘): 轮询到点才发下一笔,
+// 失败因此不会落成倒计时锁, 锁一直按恢复态挡路;
 // path = 触发锁的那笔真实请求用的上游路径 (chat 或 responses), 恢复探测沿用同一条
 // 路径与请求格式; 空串 = 未记录 (旧锁 / 单元测试), 探测兜底 chat/completions。
 // trigger 标记组锁的触发成员; members 是组锁展开后的成员 (恢复失败时要一起续锁);
 // patterns 是组锁的原始成员写法 (落盘用, 单条候选的锁为空)。
 type lockState struct {
-	until    time.Time
-	reason   string
-	recover  bool
-	probing  bool
-	path     string
-	trigger  bool
-	members  []string
-	patterns []string
+	until       time.Time
+	reason      string
+	recover     bool
+	probing     bool
+	nextProbeAt time.Time
+	path        string
+	trigger     bool
+	members     []string
+	patterns    []string
 }
 
 func (l lockState) active(now time.Time) bool { return now.Before(l.until) }
@@ -232,56 +235,45 @@ func (r recoverRef) write(l lockState) {
 	r.c.locks[r.kind] = l
 }
 
-// beginRecovery 进入恢复并发起探测认领 (定时器与请求两条触发都走这里):
-//   - 目标不在恢复候选 (锁未到期, 或锁种不可探测) → 认领不到
-//   - 已有一笔探测在飞 → claimed=false, 别处正在探
-//   - 否则标记 recover+probing=true, 返回 claimed=true, 由调用方发探测
-//
-// 调用方须已开启恢复探测 (c.recoverProbe)。
-func (c *cand) beginRecovery() (recoverRef, bool) {
+// probeOwner 判定这把锁是不是该自己发探测: 组锁只对触发成员发起, 同组其它成员跟随结果;
+// 单条候选的锁 (没有成员表) 由它自己负责。
+func (l lockState) probeOwner() bool { return l.trigger || len(l.members) == 0 }
+
+// claimRecovery 认领一笔恢复探测 (只由轮询线程调用, 所以不存在并发认领):
+// 按锁种顺序找第一把「锁时间已到、该自己负责、没在探测中、已过再探时刻」的锁, 标记
+// recover+probing 并返回引用; 没有可认领的返回 claimed=false, 轮询下一拍再看。
+func (c *cand) claimRecovery(now time.Time) (recoverRef, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.recoverProbe {
 		return recoverRef{}, false
 	}
-	r, ok := c.findRecoverLocked()
-	if !ok {
-		return recoverRef{}, false
-	}
-	l := r.read()
-	if l.probing {
-		return r, false
-	}
-	l.recover, l.probing = true, true
-	r.write(l)
-	c.signal()
-	return r, true
-}
-
-// findRecoverLocked 找该候选上处于「已到期待恢复」或「已过期且锁种可探测」的锁槽
-// (需持 c.mu)。返回的 recoverRef 带上锁里记的上游路径, 供探测沿用。
-func (c *cand) findRecoverLocked() (recoverRef, bool) {
-	now := time.Now()
 	for _, kind := range lockKinds {
 		l, ok := c.locks[kind]
-		if !ok {
+		if !ok || !recoverProbeable(kind) || l.active(now) || l.probing || !l.probeOwner() {
 			continue
 		}
-		if l.recover || (recoverProbeable(kind) && !l.active(now)) {
-			return recoverRef{c: c, kind: kind, reason: l.reason, path: l.path}, true
+		if now.Before(l.nextProbeAt) {
+			continue // 上一次探测失败后还没到再探时刻
 		}
+		l.recover, l.probing = true, true
+		c.locks[kind] = l
+		c.signal()
+		return recoverRef{c: c, kind: kind, reason: l.reason, path: l.path}, true
 	}
 	return recoverRef{}, false
 }
 
-// settleRecovery 结束一笔恢复探测: 成功清锁解锁 (返回零 until); 失败按原锁种对应时长
-// 重新活跃加锁 (返回新的 until, 供上层重挂定时器)。recover/probing 都重置; 重锁保留
-// 触发路径 (path), 让探测失败后的下一轮仍沿同一路径再探。
-func (c *cand) settleRecovery(r recoverRef, ok bool, g GateCfg) time.Time {
+// settleRecovery 结束一笔恢复探测 (唯一结算点):
+//   - 通过: 清掉这把锁 (组锁的其它成员由调用方跟随清除);
+//   - 失败: 锁留在恢复态 (仍挡路, 界面继续按恢复态显示), 只复位探测在飞, 并把再探时刻
+//     记成 now + 该锁种的重锁时长 —— 轮询到点再探, 失败不会落成倒计时锁。
+func (c *cand) settleRecovery(r recoverRef, ok bool, g GateCfg) {
 	now := time.Now()
 	c.mu.Lock()
 	if ok {
-		r.write(lockState{})
+		// 直接删掉这条锁记录: 留一条零值记录会被轮询当成「到期且该探」的锁反复探测。
+		delete(c.locks, r.kind)
 		if r.kind == lockConcurrency {
 			c.setConcLocked(false)
 		}
@@ -291,16 +283,14 @@ func (c *cand) settleRecovery(r recoverRef, ok bool, g GateCfg) time.Time {
 		}
 		c.mu.Unlock()
 		c.signal()
-		return time.Time{}
+		return
 	}
-	until := now.Add(recoverLockDur(r.kind, g))
 	l := r.read()
-	l.until, l.reason, l.path = until, r.reason, r.path
-	l.recover, l.probing = false, false
+	l.recover, l.probing = true, false
+	l.nextProbeAt = now.Add(recoverLockDur(r.kind, g))
 	r.write(l)
 	c.mu.Unlock()
 	c.signal()
-	return until
 }
 
 // recoverLockDur 是探测失败后重新加锁的时长, 按锁种取各自的配置。
@@ -329,7 +319,7 @@ func (c *cand) denyRecovery() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for kind, l := range c.locks {
-		l.recover, l.probing = false, false
+		l.recover, l.probing, l.nextProbeAt = false, false, time.Time{}
 		c.locks[kind] = l
 	}
 }

@@ -138,11 +138,14 @@
   判定, 永不触发低性能锁. 同家别的候选照常发送. 锁与历史性能样本落盘到日志同目录
   `gate-state-2.json`, 重启仍生效.
    锁到期后默认**不直接放行**: 先由恢复探测 (内置 `max_tokens=1` 最小请求) 验证可达性,
-   探测通过才解锁, 失败按原锁时长重锁 (`probe_enabled`, 缺省开; 命中恢复态的真实请求也会
-   补触发一笔探测, 但请求本身仍按锁定进下一候选). 探测沿用触发锁的那笔请求的接口
+   探测通过才解锁 (`probe_enabled`, 缺省开). 触发源只有一个: 后台轮询每 2 秒比较锁的到期
+   时间与探测状态, 锁时间已到、没有探测在飞、且过了再探时刻就发一笔; 真实请求不参与触发
+   (命中恢复态时只按锁定进下一候选). 探测沿用触发锁的那笔请求的接口
    (`chat/completions` 或 `/responses`), 不计入吞吐 / 性能样本. 探测自身有整体时限
-   (`response_header_sec`, 覆盖建连 + 等头 + 读体全程), 超时或读体失败都按探测失败重锁;
-   探测链路 panic 也兜底结算. 低性能锁的探测还要过
+   (`response_header_sec`, 覆盖建连 + 等头 + 读体全程), 超时或读体失败都按探测失败结算;
+   探测链路 panic 也走同一个结算出口. 失败时锁留在恢复态 (仍挡路, 界面继续 `00:00`),
+   只复位探测在飞并把再探时刻记为 `now + 该锁种重锁时长`, 轮询到点再探 —— 不落成倒计时锁.
+   低性能锁的探测还要过
    `lowperf_ttfb_max_sec` 时延门槛 (超限视为失败重锁), 且解锁后一个观察窗口内再次变慢时,
    重锁时长逐次翻倍 (基础 ×2/×4/×8 封顶) —— 免得「放行一笔又锁上」的周期抖动.
 
@@ -277,7 +280,8 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
   `lock` (`lock(quota 组名 05:00)` / `lock(breaker 05:00)` /
   `lock(lowperf peak 2.0 / avg 1.0 05:00 | ttfb 45s 05:00)`) / `unlock` (到期恢复
   `unlock`, 人工解锁 `unlock(manual N)`) / `probe` (开始 `probe`, 通过 `probe → ok`, 失败
-  `probe → fail(request|transport|timeout|body|http 502|ttfb 45s|panic) → lock(原因 05:00)`) / `start` / `reload`.
+  `probe → fail(request|transport|timeout|body|http 502|ttfb 45s|panic) → wait(原因 05:00)`,
+  最后的 05:00 是下一次再探的间隔, 锁本身仍停在恢复态) / `start` / `reload`.
   阶段战报与收尾带 `req` + `logical`; 锁 / 探测 / 启动没有 `req`, 消费方按 `upstream` /
   `model` 显示. 仅仅首字节慢、没有触发锁的请求不发事件. TUI 显示时把同一秒内同一请求的
   `stage` / `ok` / `error` 事件折叠成一条链 (桥接阶段去重, 取信息量更多的表达), 跨秒拆条;
@@ -297,7 +301,7 @@ data: {"error":{"message":"upstream stream ended unexpectedly","type":"upstream_
 { "version": "1fc741d" }
 ```
 
-- `version`: 语义化版本号 (当前 `1.6.0`), 定义在 `src/version.go` 的 `var version`,
+- `version`: 语义化版本号 (当前 `1.7.0`), 定义在 `src/version.go` 的 `var version`,
   随代码变更递增 (规则见根目录 AGENTS.md); 常规构建直接用源码里的版本,
   发布构建可用 `make VERSION=x build` 覆盖注入, 都不经 make 时回退为二进制嵌入的
   git 提交号, 都拿不到写 `dev`.

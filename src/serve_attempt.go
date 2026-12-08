@@ -49,9 +49,7 @@ func (s *serveState) skipCandidate(at attempt, pref bool) bool {
 	}
 	if locked, left, reason := at.cd.locked(); locked {
 		// 锁内不真发 (该模型的熔断锁 / 它所属组的额度锁), 直接换下一个候选。
-		// 若这是恢复态 (锁已到期待探测通过): 后台顺手发起一笔恢复探测, 请求本身
-		// 仍照锁定规则进下一个候选, 不等待结果。
-		s.app.kickRecovery(at.cd)
+		// 恢复态的探测由轮询触发, 这里只跳过, 不参与探测触发。
 		// 偏好候选被长期锁 (额度 / 低性能 / 熔断) 顶班: 成功后直接迁移偏好。
 		if pref && stickyLongLock(reason) {
 			s.stickyLong = true
@@ -155,7 +153,6 @@ func (s *serveState) acquireCandidate(at attempt) (kind slotKind, ok bool) {
 	s.lastUpID, s.lastMod = at.up.ID, at.mod
 	s.failed++
 	if why == "locked" {
-		s.app.kickRecovery(at.cd)
 		s.lockedSkips++
 		if _, left, _ := at.cd.locked(); left > s.gateLeft {
 			s.gateLeft = left

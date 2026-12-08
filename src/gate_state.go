@@ -86,9 +86,7 @@ func (a *App) addLock(c *cand, kind string, dur time.Duration, path string) {
 		}
 		cd.applyLock(kind, st)
 	}
-	if c.recoverProbe && recoverProbeable(kind) {
-		a.armLockRecovery(recoverRef{c: c, kind: kind, reason: kind, path: path}, until)
-	}
+	// 到期后的恢复探测由轮询接住 (pollProbes), 加锁这里不用挂定时器。
 	a.saveGateState()
 }
 
@@ -317,10 +315,7 @@ func (a *App) loadGateState() {
 		}
 		l := lockState{until: until, reason: rec.Reason, path: rec.Path, trigger: rec.Trigger, patterns: rec.Patterns}
 		c.applyLock(rec.Kind, l)
-		// 活跃且可探测的锁: 重挂恢复定时器, 让到期后继续走恢复探测。
-		if c.recoverProbe && recoverProbeable(rec.Kind) {
-			a.armLockRecovery(recoverRef{c: c, kind: rec.Kind, reason: rec.Reason, path: rec.Path}, until)
-		}
+		// 到期后的恢复探测由轮询接住, 恢复时不用补挂定时器。
 		restored++
 	}
 	caps := 0

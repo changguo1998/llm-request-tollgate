@@ -133,7 +133,7 @@ type candView struct {
 	LockMs     int64  `json:"lock_ms"`    // > 0 = 至少一个额度组在锁中, 取最久的
 	LockWhy    string `json:"lock_why"`   // quota
 	// LockRecover: 有锁已到期待恢复探测 (LockMs 可能为 0): 界面按 00:00 显示, 探测通过
-	// 或判定失败重锁后才变。探测期间必须一直可见, 否则恢复卡死时界面看不出异常。
+	// 或判定失败后仍留在恢复态; 探测期间必须一直可见, 否则界面看不出异常。
 	LockRecover bool            `json:"lock_recover,omitempty"`
 	Groups      []candGroup     `json:"groups,omitempty"` // 该上游声明的额度组 (按配置顺序)
 	Models      []candModelLock `json:"models,omitempty"` // 每个真实模型的队列 / 退避 / 熔断锁
